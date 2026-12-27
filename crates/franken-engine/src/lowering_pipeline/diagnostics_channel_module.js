@@ -5,7 +5,6 @@
   // Named channels are retained for this module instance's lifetime. Unlike
   // Node's weak registry, inactive names are not reclaimed before that point.
   const apply = Reflect.apply;
-  const define = Object.defineProperty;
   const create = Object.create;
   const MapClass = Map;
   const mapGet = Map.prototype.get;
@@ -26,9 +25,7 @@
 
   function invalid(name) {
     const error = new Type('Invalid ' + name);
-    const descriptor = create(null);
-    descriptor.value = 'ERR_INVALID_ARG_TYPE'; descriptor.configurable = true; descriptor.writable = true;
-    define(error, 'code', descriptor);
+    error.code = 'ERR_INVALID_ARG_TYPE';
     return error;
   }
   function state(channel) {

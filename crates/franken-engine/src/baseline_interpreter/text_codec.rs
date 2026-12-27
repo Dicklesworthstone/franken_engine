@@ -25,6 +25,9 @@ mod prefix_tests;
 pub(super) const TEXT_ENCODER_TYPE: &str = "TextEncoder";
 pub(super) const TEXT_DECODER_TYPE: &str = "TextDecoder";
 
+/// What an input without bytes should have been.
+const NOT_DECODABLE: &str = "ArrayBuffer, TypedArray or DataView to decode";
+
 /// The canonical encoding name of a TextDecoder label (WHATWG Encoding 4.2,
 /// for the encodings supported here), or `None` when it is unsupported.
 fn canonical_decoder_encoding(label: &str) -> Option<&'static str> {
@@ -89,13 +92,27 @@ impl InterpreterCore {
         let label = match label_arg {
             Value::Undefined => "utf-8".to_string(),
             Value::Str(label) => label.to_string(),
-            other => self.value_to_string(&other),
+            other => {
+                let text = self
+                    .scoped_conversion(|core| core.conversion_to_string(module, other))?
+                    .to_string();
+                if let Some(converted) = self.take_pending_hostcall_result_label() {
+                    observed = observed.join(&converted);
+                }
+                text
+            }
         };
-        let encoding =
-            canonical_decoder_encoding(&label).ok_or_else(|| InterpreterError::RangeError {
-                message: format!("The \"{label}\" encoding is not supported"),
-            })?;
-        let (fatal, ignore_bom) = match self.arg_or_undefined(args, 1)? {
+        let options = self.arg_or_undefined(args, 1)?;
+        if !matches!(options, Value::Undefined | Value::Null) && !options.is_object_like() {
+            return Err(self.argument_type_error(module, "options", "of type object", &options));
+        }
+        let Some(encoding) = canonical_decoder_encoding(&label) else {
+            let message = format!("The \"{label}\" encoding is not supported");
+            let error =
+                self.throw_buffer_node_error("RangeError", "ERR_ENCODING_NOT_SUPPORTED", message);
+            return Err(self.error_about(&observed, error));
+        };
+        let (fatal, ignore_bom) = match options {
             Value::Object(options) => {
                 if let Some(mutation_label) = self.object_mutation_labels.get(&options) {
                     observed = observed.join(mutation_label);
@@ -202,9 +219,19 @@ impl InterpreterCore {
             }
             "encodeInto" => {
                 let encoder = self.text_codec_receiver(&receiver, TEXT_ENCODER_TYPE, method)?;
-                let text = self.text_codec_input_string(args)?;
+                let text = match self.arg_or_undefined(args, 0)? {
+                    Value::Str(text) => text,
+                    other => {
+                        return Err(self.argument_type_error(
+                            module,
+                            "src",
+                            "of type string",
+                            &other,
+                        ));
+                    }
+                };
                 let destination = self.arg_or_undefined(args, 1)?;
-                let (dest_id, view) = match &destination {
+                let bytes = match &destination {
                     Value::Object(object_id) => self
                         .heap
                         .get(object_id.0 as usize)
@@ -212,12 +239,15 @@ impl InterpreterCore {
                         .filter(|view| view.kind == TypedArrayKind::Uint8)
                         .map(|view| (*object_id, view)),
                     _ => None,
-                }
-                .ok_or_else(|| InterpreterError::TypeError {
-                    expected: "Uint8Array destination for TextEncoder.prototype.encodeInto"
-                        .to_string(),
-                    got: destination.type_name().to_string(),
-                })?;
+                };
+                let Some((dest_id, view)) = bytes else {
+                    return Err(self.argument_type_error(
+                        module,
+                        "dest",
+                        "an instance of Uint8Array",
+                        &destination,
+                    ));
+                };
                 let (encoded, read) = encoder::encoded_prefix(&text, view.byte_length);
                 let written = encoded.len();
                 let offset = view.byte_offset;
@@ -308,12 +338,14 @@ impl InterpreterCore {
                         }
                         value.is_truthy()
                     }
+                    other if other.is_object_like() => false,
                     other => {
-                        return Err(InterpreterError::TypeError {
-                            expected: "an options object for TextDecoder.prototype.decode"
-                                .to_string(),
-                            got: other.type_name().to_string(),
-                        });
+                        return Err(self.argument_type_error(
+                            module,
+                            "options",
+                            "of type object",
+                            &other,
+                        ));
                     }
                 };
                 // Input views may carry Secret bytes in their backing
@@ -336,7 +368,17 @@ impl InterpreterCore {
                 // This performs no input copy. The second access below holds
                 // the backing's existing read guard through native decoding;
                 // no guest code runs between validation and that access.
-                self.with_text_codec_input_bytes(&input, |_| ())?;
+                if let Err(error) = self.with_text_codec_input_bytes(&input, |_| ()) {
+                    if !matches!(&error, InterpreterError::TypeError { expected, .. } if expected == NOT_DECODABLE)
+                    {
+                        return Err(error);
+                    }
+                    let message = "The \"list\" argument must be an instance of \
+                         SharedArrayBuffer, ArrayBuffer or ArrayBufferView.";
+                    let error =
+                        self.throw_native_node_error("TypeError", "ERR_INVALID_ARG_TYPE", message);
+                    return Err(self.error_about(&observed, error));
+                }
                 let (encoding, fatal, ignore_bom, mut state) = {
                     let Some(slots) = self
                         .heap
@@ -388,11 +430,16 @@ impl InterpreterCore {
                     let state_label = self.object_mutation_labels.get(&decoder).cloned();
                     self.join_into_pending_hostcall_result_label(state_label)?;
                 }
-                let text = decoded.ok_or_else(|| InterpreterError::TypeError {
-                    expected: format!("valid {encoding} data"),
-                    got: format!("The encoded data was not valid for encoding {encoding}"),
-                })?;
-                Ok(Value::Str(text))
+                if let Some(text) = decoded {
+                    return Ok(Value::Str(text));
+                }
+                let label = self.json_parse_context_label()?;
+                let error = self.throw_native_node_error(
+                    "TypeError",
+                    "ERR_ENCODING_INVALID_ENCODED_DATA",
+                    format!("The encoded data was not valid for encoding {encoding}"),
+                );
+                Err(self.error_about(&label, error))
             }
             _ => Err(InterpreterError::TypeError {
                 expected: "TextEncoder or TextDecoder method".to_string(),
@@ -428,7 +475,7 @@ impl InterpreterCore {
         read: impl FnOnce(&[u8]) -> R,
     ) -> Result<R, InterpreterError> {
         let not_a_buffer = || InterpreterError::TypeError {
-            expected: "ArrayBuffer, TypedArray or DataView to decode".to_string(),
+            expected: NOT_DECODABLE.to_string(),
             got: input.type_name().to_string(),
         };
         let Value::Object(object_id) = input else {
@@ -1101,7 +1148,12 @@ mod streaming_decoder_tests {
                 "TextEncoder.encodeInto pending label must reflect destination binary_storage_label"
             );
 
-            // 3. TextDecoder constructor preserves intrinsic IFC label of arg 0.
+            // 3. TextDecoder constructor preserves intrinsic IFC label of arg 0,
+            //    which it converts like the running module would.
+            let module = Ir3Module::new(
+                crate::hash_tiers::ContentHash::compute(b"decoder-label"),
+                "decoder-label",
+            );
             let label_obj = core.alloc_primitive_wrapper(Value::str("utf-8")).unwrap();
             if expected_label != Label::Public {
                 core.join_object_mutation_label(label_obj, &expected_label)
@@ -1111,7 +1163,7 @@ mod streaming_decoder_tests {
                 .unwrap();
             core.clear_pending_hostcall_result_label();
             let Value::Object(decoder_id) = core
-                .construct_text_decoder(None, RegRange { start: 0, count: 1 })
+                .construct_text_decoder(Some(&module), RegRange { start: 0, count: 1 })
                 .unwrap()
             else {
                 panic!("TextDecoder constructor must return an object");

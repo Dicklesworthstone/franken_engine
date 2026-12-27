@@ -56,14 +56,6 @@ const DIFFERENT: &[(&str, &[&str])] = &[
         &["captureStackTrace", "push long", "ta species object"],
     ),
     ("receivers", &["Date.toTemporalInstant value {}"]),
-    // Node repeats itself: 'The "The value argument must be specified" ...'.
-    ("objects", &["structuredClone none"]),
-    ("protocols", &["structuredClone"]),
-    // An Error, where Node throws a DOMException.
-    (
-        "operands",
-        &["structuredClone fn", "structuredClone symbol"],
-    ),
     // Accepted, where Node throws.
     ("objects", &["localeCompare"]),
     ("protocols", &["URL call"]),

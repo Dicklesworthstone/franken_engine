@@ -1,0 +1,4 @@
+31	encode on another object => TypeError ERR_INVALID_THIS | TypeError [ERR_INVALID_THIS]: Value of "this" must be of type TextEncoder
+32	encodeInto on another object => TypeError ERR_INVALID_THIS | TypeError [ERR_INVALID_THIS]: Value of "this" must be of type TextEncoder
+33	encode on undefined => TypeError ERR_INVALID_THIS | TypeError [ERR_INVALID_THIS]: Value of "this" must be of type TextEncoder
+35	encoding of another object => TypeError ERR_INVALID_THIS | TypeError [ERR_INVALID_THIS]: Value of "this" must be of type TextEncoder

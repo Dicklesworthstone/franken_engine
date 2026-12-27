@@ -148,6 +148,7 @@ mod tests {
         let names: BTreeSet<String> = GLOBALS.iter().map(|name| (*name).into()).collect();
         let mut protected = BTreeSet::from([
             "globalThis".to_string(),
+            "%NodeError".to_string(),
             "%UtilCallbackifyNextTick".to_string(),
         ]);
         protected.extend(OPERATIONS.iter().map(|(_, name, _)| (*name).to_string()));

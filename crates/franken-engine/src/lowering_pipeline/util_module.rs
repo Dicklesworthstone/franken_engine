@@ -89,8 +89,9 @@ use super::with_statement::{
 };
 use crate::ast::ParseGoal;
 use crate::ast::{
-    BindingPattern, CatchClause, Expression, MethodDefinition, SourceSpan, Statement, SwitchCase,
-    SyntaxTree, VariableDeclaration, VariableDeclarationKind, VariableDeclarator,
+    AssignmentOperator, BindingPattern, CatchClause, Expression, MethodDefinition, SourceSpan,
+    Statement, SwitchCase, SyntaxTree, VariableDeclaration, VariableDeclarationKind,
+    VariableDeclarator,
 };
 use crate::baseline_interpreter::is_node_core_module_specifier;
 use crate::js_string::JsString;
@@ -223,6 +224,7 @@ pub(super) fn intrinsic_capability(name: &str) -> Option<&'static str> {
         "%StreamPreserveChunks" => Some("builtin:StreamPreserveChunks"),
         "%StreamDeferIdleEof" => Some("builtin:StreamDeferIdleEof"),
         "%NodeBuiltinMajor" => Some("builtin:NodeBuiltinMajor"),
+        NODE_ERROR_INTRINSIC => Some("builtin:NodeError"),
         "%NodeMimeParse" => Some("builtin:NodeMimeParse"),
         "%NodeMimeParameterError" => Some("builtin:NodeMimeParameterError"),
         "%NodeMimeParametersString" => Some("builtin:NodeMimeParametersString"),
@@ -2249,6 +2251,47 @@ impl Walk for NativeBufferPlatform {
     }
 }
 
+/// Gives an error its code, and makes it one that shows the code as those of
+/// Node's own JavaScript do (baseline_interpreter/node_errors.rs).
+const NODE_ERROR_INTRINSIC: &str = "%NodeError";
+
+/// In the sources of the engine's modules `error.code = code` is how an error
+/// gets its code. The files keep the plain assignment, with which they also run
+/// in Node. `object['code'] = code` stays an assignment.
+fn names_an_error_code(expression: &mut Expression) {
+    let Expression::Assignment {
+        operator: AssignmentOperator::Assign,
+        left,
+        right,
+        ..
+    } = expression
+    else {
+        return;
+    };
+    let Expression::Member {
+        object,
+        property,
+        computed: false,
+        ..
+    } = left.as_mut()
+    else {
+        return;
+    };
+    if !matches!(object.as_ref(), Expression::Identifier(_))
+        || !matches!(property.as_ref(), Expression::Identifier(name) if name == "code")
+    {
+        return;
+    }
+    let error = std::mem::replace(object.as_mut(), Expression::UndefinedLiteral);
+    let code = std::mem::replace(right.as_mut(), Expression::UndefinedLiteral);
+    *expression = Expression::Call {
+        callee: Box::new(Expression::Identifier(NODE_ERROR_INTRINSIC.to_string())),
+        arguments: vec![error, code],
+        span: None,
+        diagnostic_site: Default::default(),
+    };
+}
+
 struct ModuleRenamer {
     through_global_object: BTreeSet<String>,
 }
@@ -2287,7 +2330,9 @@ impl Walk for ModuleRenamer {
             }
             return Ok(());
         }
-        walk_expression(self, expression)
+        walk_expression(self, expression)?;
+        names_an_error_code(expression);
+        Ok(())
     }
 }
 
@@ -2991,7 +3036,11 @@ mod tests {
         let mut protected = module_source(&globals, PureModule::AsyncHooks).unwrap();
         assert_eq!(
             free_names(&mut protected),
-            BTreeSet::from(["globalThis".into(), "%AsyncFrame".into()])
+            BTreeSet::from([
+                "globalThis".into(),
+                "%AsyncFrame".into(),
+                NODE_ERROR_INTRINSIC.into()
+            ])
         );
         assert_eq!(intrinsic_capability("__franken_async_frame"), None);
         assert_eq!(
@@ -3033,20 +3082,22 @@ mod tests {
 
     /// These sources read only their listed globals (bd-9vouw.303,
     /// bd-9vouw.538), and with all of them declared by the program they read
-    /// them through `globalThis`: no other ambient name, no intrinsic, no
-    /// HostCall.
+    /// them through `globalThis`: no other ambient name, no intrinsic but the
+    /// one that gives an error its code, no HostCall.
     #[test]
     fn plain_sources_read_only_their_globals() {
-        for (module, globals) in [
-            (PureModule::Vm, &VM_GLOBALS[..]),
-            (PureModule::Tty, &TTY_GLOBALS[..]),
-            (PureModule::Punycode, &PUNYCODE_GLOBALS[..]),
+        for (module, globals, intrinsics) in [
+            (PureModule::Vm, &VM_GLOBALS[..], &[NODE_ERROR_INTRINSIC][..]),
+            (PureModule::Tty, &TTY_GLOBALS[..], &[NODE_ERROR_INTRINSIC]),
+            (PureModule::Punycode, &PUNYCODE_GLOBALS[..], &[]),
         ] {
             let expected: BTreeSet<String> = globals.iter().map(|name| name.to_string()).collect();
             let free = free_names(&mut parse_module_source(module).expect("parses"));
             assert_eq!(free, expected);
             let protected = free_names(&mut module_source(&expected, module).expect("builds"));
-            assert_eq!(protected, BTreeSet::from(["globalThis".to_string()]));
+            let mut read = BTreeSet::from(["globalThis".to_string()]);
+            read.extend(intrinsics.iter().map(|name| name.to_string()));
+            assert_eq!(protected, read);
         }
     }
 
@@ -3076,6 +3127,7 @@ mod tests {
                 "arguments".to_string(),
                 "%NativeBufferPlatform".to_string(),
                 "%NodeBuiltinMajor".to_string(),
+                NODE_ERROR_INTRINSIC.to_string(),
                 "%NativeBufferConstructor".to_string(),
                 "%NativeBlobConstructor".to_string(),
                 "%NativeBinaryPrimordials".to_string(),
@@ -3845,6 +3897,7 @@ mod events_tests {
             .map(|(_, name)| name.to_string())
             .collect();
         expected.insert("%NodeBuiltinMajor".to_string());
+        expected.insert(NODE_ERROR_INTRINSIC.to_string());
         expected.insert("globalThis".to_string());
         expected.insert("arguments".to_string());
         assert_eq!(protected, expected);
@@ -3949,6 +4002,7 @@ mod assert_tests {
                 "%AssertCallExpression",
                 "%AssertLineDiff",
                 "%NodeBuiltinMajor",
+                NODE_ERROR_INTRINSIC,
                 TYPE_TAG_INTRINSIC,
                 "globalThis",
                 "arguments"
@@ -4036,7 +4090,7 @@ mod timers_tests {
             .iter()
             .map(|(_, name)| name.to_string())
             .collect();
-        expected.extend(["globalThis", "arguments"].map(str::to_string));
+        expected.extend(["globalThis", "arguments", NODE_ERROR_INTRINSIC].map(str::to_string));
         assert_eq!(protected, expected);
     }
 }
@@ -4118,7 +4172,13 @@ mod string_decoder_tests {
         let protected = super::tests::free_names(
             &mut module_source(&names, PureModule::StringDecoder).expect("protected decoder"),
         );
-        assert_eq!(protected, ["globalThis".to_string()].into_iter().collect());
+        assert_eq!(
+            protected,
+            ["globalThis", NODE_ERROR_INTRINSIC]
+                .map(str::to_string)
+                .into_iter()
+                .collect()
+        );
     }
 }
 

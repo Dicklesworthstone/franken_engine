@@ -691,7 +691,7 @@ pub(super) const BUILTIN_FUNCTION_LENGTHS: &[(&str, &str, u8)] = &[
     ("globalThis", "setImmediate", 4),
     ("globalThis", "setInterval", 5),
     ("globalThis", "setTimeout", 5),
-    ("globalThis", "structuredClone", 0),
+    ("globalThis", "structuredClone", 2),
     ("globalThis", "unescape", 1),
     ("querystring", "parse", 4),
     ("querystring", "qsEscape", 1),

@@ -41,7 +41,7 @@ impl InterpreterCore {
         direction: CryptoSignatureDirection,
     ) -> Result<Value, InterpreterError> {
         let label = self.crypto_invocation_label(args)?;
-        let algorithm = self.crypto_required_string_arg(args, 0, "crypto signature digest")?;
+        let algorithm = self.crypto_string_argument(args, 0, "algorithm", &label)?;
         if !["sha256", "sha-256", "rsa-sha256"]
             .iter()
             .any(|name| algorithm.eq_ignore_ascii_case(name))

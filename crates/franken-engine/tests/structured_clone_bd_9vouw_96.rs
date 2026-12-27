@@ -1,7 +1,7 @@
 //! bd-9vouw.96: `structuredClone` (HTML structured clone).
 //!
 //! `typeof structuredClone` was "undefined" (Node: "function"). PROGRAM runs
-//! the cases below; NODE_OUTPUT is Node v22.2.0's output for it, line by line:
+//! the cases below; NODE_OUTPUT is Node v22.24.0's output for it, line by line:
 //! - shared references and cycles;
 //! - Map (object keys), Set, Date (valid and invalid), RegExp (lastIndex resets);
 //! - errors: the constructor from `name`, subclasses to Error, extra props dropped;
@@ -87,7 +87,7 @@ try { structuredClone(); } catch (err) { console.log(err.name, err.code, err.mes
 let deep = []; let cur = deep; for (let i = 0; i < 999; i++) { const next = []; cur.push(next); cur = next; }
 let dc2 = structuredClone(deep); let depth = 0; while (dc2.length) { dc2 = dc2[0]; depth++; } console.log(depth);"#;
 
-/// Node v22.2.0's output for `PROGRAM`.
+/// Node v22.24.0's output for `PROGRAM`.
 const NODE_OUTPUT: &str = r#"{"a":1,"b":"x","c":[1,2,{"d":true}],"n":null} true true true true
 true true true root
 true true
@@ -112,7 +112,7 @@ true 1 2
 1.5 -2 2
 5 s null undefined 10n true
 true true
-function 0 structuredClone
+function 2 structuredClone
 object true 3
 object ab 2
 2
@@ -124,7 +124,7 @@ DataCloneError #<WeakMap> could not be cloned. 25 true
 DataCloneError #<WeakSet> could not be cloned. 25 true
 DataCloneError #<Promise> could not be cloned. 25 true
 DataCloneError #<Object> could not be cloned. 25 true
-TypeError ERR_MISSING_ARGS The value argument must be specified
+TypeError ERR_MISSING_ARGS The "The value argument must be specified" argument must be specified
 999"#;
 
 fn console_output(source: &str) -> Result<String, String> {

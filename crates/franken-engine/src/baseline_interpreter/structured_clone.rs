@@ -18,9 +18,8 @@
 //!   an own `message`, `stack` and `cause`.
 //!
 //! Functions, symbols, Promises, WeakMap/WeakSet, generators, iterators,
-//! proxies and other engine objects throw a DataCloneError (`code` 25, with
-//! Node's message). The engine has no DOMException, so that is an Error named
-//! DataCloneError, like btoa's InvalidCharacterError. `options.transfer`
+//! proxies and other engine objects throw a DOMException named DataCloneError
+//! with Node's message. `options.transfer`
 //! accepts iterable lists of ArrayBuffers. Validation precedes the graph
 //! walk; bytes are read after its getters finish, and sources are detached
 //! only after successful serialization and result preparation.
@@ -35,9 +34,6 @@ use super::*;
 
 mod buffer_copy;
 mod transfer;
-
-/// Node's DOMException code for DataCloneError.
-const DATA_CLONE_ERR_CODE: i64 = 25;
 
 /// Error constructors a cloned error keeps (HTML serializable errors).
 const SERIALIZABLE_ERROR_NAMES: [&str; 7] = [
@@ -144,7 +140,9 @@ impl InterpreterCore {
             return Err(self.throw_buffer_node_error(
                 "TypeError",
                 "ERR_MISSING_ARGS",
-                "The value argument must be specified".to_string(),
+                // Node's text: the name it puts between the quotes is a sentence.
+                "The \"The value argument must be specified\" argument must be specified"
+                    .to_string(),
             ));
         }
         let value = self.builtin_arg(args, 0)?.unwrap_or(Value::Undefined);
@@ -508,9 +506,11 @@ impl InterpreterCore {
             .map(|view| view.buffer)
             .or_else(|| object.data_view.as_ref().map(|view| view.buffer));
         let array_buffer = object.array_buffer.is_some();
-        let detached = object
-            .array_buffer
-            .as_ref()
+        let data_view = object.data_view.is_some();
+        let detached = self
+            .heap
+            .get(view_buffer.unwrap_or(id).0 as usize)
+            .and_then(|object| object.array_buffer.as_ref())
             .is_some_and(|backing| backing.detached);
         let out_of_bounds = object
             .typed_array
@@ -526,9 +526,14 @@ impl InterpreterCore {
         let blob = object.blob().is_some();
 
         if detached || out_of_bounds {
-            return Err(
-                self.throw_data_clone_error("Detached or out-of-bounds buffer", &state.label)
-            );
+            let what = if detached {
+                "An ArrayBuffer is detached and"
+            } else if data_view {
+                "#<DataView>"
+            } else {
+                "[object Object]"
+            };
+            return Err(self.throw_data_clone_error(what, &state.label));
         }
 
         let item_label = object_label.join(context_label);
@@ -659,6 +664,44 @@ impl InterpreterCore {
                 return Err(self.throw_data_clone_error(&format!("#<{name}>"), &state.label));
             }
             None => {}
+        }
+        let object = self.heap.get(id.0 as usize);
+        if object.is_some_and(|object| object.weak_ref_target().is_some()) {
+            return Err(self.throw_data_clone_error("#<WeakRef>", &state.label));
+        }
+        let class = match object.and_then(HeapObject::brand) {
+            Some("FinalizationRegistry") => Some("FinalizationRegistry"),
+            // The class of what `segment` returns has no name.
+            Some("Intl.Segments") => Some("Object"),
+            Some(brand) => brand.strip_prefix("Intl.").and_then(intl::service_name),
+            None => None,
+        };
+        if let Some(class) = class {
+            return Err(self.throw_data_clone_error(&format!("#<{class}>"), &state.label));
+        }
+        // Web classes that Node does not clone. (A clone would be an empty
+        // object: what makes them is in slots of the engine.)
+        let fetch_class = object
+            .and_then(HeapObject::host_slots)
+            .is_some_and(|slots| {
+                matches!(
+                    slots,
+                    HostObjectSlots::FetchHeaders(_)
+                        | HostObjectSlots::FetchRequest(_)
+                        | HostObjectSlots::FetchResponse(_)
+                )
+            });
+        if self.url_objects.contains_key(&id)
+            || self.url_search_params.contains_key(&id)
+            || fetch_class
+            || (self.has_form_data_tag(id)?
+                && self.is_authenticated_form_data(module, &Value::Object(id))?)
+        {
+            return Err(self.throw_dom_exception(
+                "Cannot clone object of unsupported type.",
+                "DataCloneError",
+                state.label.clone(),
+            ));
         }
         if self.inspect_is_error(id) {
             return self
@@ -869,6 +912,10 @@ impl InterpreterCore {
         state: &mut CloneState,
         tasks: &mut Vec<CloneTask>,
     ) -> Result<Value, InterpreterError> {
+        let dom_exception = match self.builtin_prototypes.get("DOMException").copied() {
+            Some(prototype) => self.prototype_chain_contains(id, prototype)?,
+            None => false,
+        };
         let name = match self.chain_data_property(id, "name") {
             Some(Value::Str(name)) => SERIALIZABLE_ERROR_NAMES
                 .into_iter()
@@ -895,7 +942,8 @@ impl InterpreterCore {
             self.settle_copied_stack(id)?;
         }
         let stack = self.shown_stack(id);
-        let cause = own(self, "cause");
+        // HTML serializes the name, message and stack of a DOMException.
+        let cause = own(self, "cause").filter(|_| !dom_exception);
         let message_key = RuntimePropertyKey::String(JsString::from("message"));
         let stack_key = RuntimePropertyKey::String(JsString::from("stack"));
         let cause_key = RuntimePropertyKey::String(JsString::from("cause"));
@@ -910,22 +958,45 @@ impl InterpreterCore {
         let cause_label = self
             .runtime_property_label(id, &cause_key)
             .join(context_label);
+        let name_key = RuntimePropertyKey::String(JsString::from("name"));
+        let name_label = if dom_exception {
+            self.runtime_property_label(id, &name_key)
+                .join(context_label)
+        } else {
+            Label::Public
+        };
         let error_label = self
             .structured_clone_object_label(id)
             .join(context_label)
+            .join(&name_label)
             .join(&message_label)
             .join(&stack_label)
             .join(&cause_label);
         state.label = state.label.join(&error_label);
-        let prototype = self.ensure_builtin_prototype(name)?;
-        let clone = self.alloc_object_with_prototype(Some(prototype))?;
-        state.memory.insert(id, clone);
-        self.initialize_error_object(
-            clone,
-            NativeErrorKind::from_intrinsic_name(name),
-            message,
-            None,
-        )?;
+        let clone = if dom_exception {
+            let message = message.map(|text| text.to_string()).unwrap_or_default();
+            let name = match self.chain_data_property(id, "name") {
+                Some(Value::Str(name)) => name.to_string(),
+                _ => String::new(),
+            };
+            let clone = self.alloc_dom_exception(&message, &name)?;
+            state.memory.insert(id, clone);
+            clone
+        } else {
+            let prototype = self.ensure_builtin_prototype(name)?;
+            let clone = self.alloc_object_with_prototype(Some(prototype))?;
+            state.memory.insert(id, clone);
+            self.initialize_error_object(
+                clone,
+                NativeErrorKind::from_intrinsic_name(name),
+                message,
+                None,
+            )?;
+            clone
+        };
+        if name_label != Label::Public {
+            self.set_own_runtime_property_label(clone, &name_key, &name_label)?;
+        }
         if message_label != Label::Public {
             self.set_own_runtime_property_label(clone, &message_key, &message_label)?;
         }
@@ -956,36 +1027,34 @@ impl InterpreterCore {
         Ok(set_id)
     }
 
-    /// Node throws a DOMException named DataCloneError (legacy code 25). The
-    /// engine has no DOMException, so the thrown value is an Error with that
-    /// `name`, Node's message and `code` 25. The message can quote the
-    /// value (a function's source, a symbol's description), so the exception
-    /// carries the walk's label.
-    fn throw_data_clone_error(&mut self, what: &str, label: &Label) -> InterpreterError {
-        let thrown = (|| -> Result<Value, InterpreterError> {
-            let prototype = self.ensure_builtin_prototype("Error")?;
-            let error_id = self.alloc_object_with_prototype(Some(prototype))?;
-            self.initialize_error_like_object(
-                error_id,
-                "DataCloneError",
-                format!("{what} could not be cloned."),
-            )?;
-            self.set_object_property(
-                error_id,
-                "code".to_string(),
-                Value::Int(DATA_CLONE_ERR_CODE),
-            )?;
-            Ok(Value::Object(error_id))
-        })();
-        let thrown = match thrown {
-            Ok(value) => value,
-            Err(err) => return err,
-        };
-        self.pending_exception = Some(thrown.clone());
-        self.pending_exception_label = label.clone();
-        InterpreterError::UncaughtException {
-            value: self.uncaught_exception_description(&thrown),
+    /// Whether a prototype of the object has the tag of `FormData`, which a
+    /// program can't take away from it. Asking for the brand itself runs the
+    /// module that has it.
+    fn has_form_data_tag(&mut self, id: ObjectId) -> Result<bool, InterpreterError> {
+        let key = RuntimePropertyKey::Symbol(WellKnownSymbol::ToStringTag.id());
+        let mut next = self.observable_prototype_of(id);
+        for _ in 0..MAX_PROTOTYPE_CHAIN_DEPTH {
+            let Some(prototype) = next else { break };
+            let tag = self
+                .heap
+                .get(prototype.0 as usize)
+                .and_then(|object| object.own_runtime_property_value(&key));
+            if matches!(&tag, Some(Value::Str(tag)) if tag.as_str() == Some("FormData")) {
+                return Ok(true);
+            }
+            next = self.observable_prototype_of(prototype);
+            if next.is_some() {
+                self.json_charge_work()?;
+            }
         }
+        Ok(false)
+    }
+
+    /// The message can quote the value (a function's source, a symbol's
+    /// description), so the exception carries the walk's label.
+    fn throw_data_clone_error(&mut self, what: &str, label: &Label) -> InterpreterError {
+        let message = format!("{what} could not be cloned.");
+        self.throw_dom_exception(&message, "DataCloneError", label.clone())
     }
 }
 

@@ -713,8 +713,18 @@ impl InterpreterCore {
         }
     }
 
+    /// What Node's own code refuses has no `errno`, and its text shows the
+    /// `code`. That of the codecs has one.
+    fn zlib_error_prototype(&mut self, error: &NodeError) -> ResultOf<ObjectId> {
+        if error.errno.is_some() {
+            self.ensure_builtin_prototype(error.name)
+        } else {
+            self.node_error_prototype(error.name, &error.code)
+        }
+    }
+
     pub(super) fn zlib_error_object(&mut self, error: &NodeError) -> ResultOf<Value> {
-        let prototype = self.ensure_builtin_prototype(error.name)?;
+        let prototype = self.zlib_error_prototype(error)?;
         let id = self.alloc_object_with_prototype(Some(prototype))?;
         self.initialize_error_like_object(id, error.name, error.message.clone())?;
         if let Some(errno) = error.errno {
@@ -731,7 +741,7 @@ impl InterpreterCore {
         }
         // Materialize the shared prototype outside the transaction so a
         // rollback can never leave builtin_prototypes pointing past heap.len().
-        if let Err(refused) = self.ensure_builtin_prototype(error.name) {
+        if let Err(refused) = self.zlib_error_prototype(error) {
             return refused;
         }
         let dominant_label = if label > &self.pending_exception_label {
@@ -776,7 +786,7 @@ impl InterpreterCore {
     ) -> ResultOf<Value> {
         // Keep the canonical Error prototype outside the rollback boundary;
         // builtin_prototypes must never retain an ObjectId truncated below.
-        self.ensure_builtin_prototype(error.name)?;
+        self.zlib_error_prototype(error)?;
         let previous_heap_len = self.heap.len();
         let previous_estimated_bytes = self.estimated_memory_bytes;
         let scheduled = self.zlib_error_object(error).and_then(|error| {

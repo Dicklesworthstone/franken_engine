@@ -2533,7 +2533,10 @@ impl InterpreterCore {
             Some(Value::Str(s)) => s.clone(),
             Some(other) => JsString::from(Self::value_to_primitive_string(other)),
         };
-        Some(if name.is_empty() {
+        Some(if let Some(code) = self.shown_error_code(id) {
+            let code = JsString::from(format!(" [{code}]: "));
+            name.concat(&code).concat(&message)
+        } else if name.is_empty() {
             message
         } else if message.is_empty() {
             name

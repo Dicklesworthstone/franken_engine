@@ -2884,11 +2884,7 @@ impl InterpreterCore {
         code: &'static str,
         message: &'static str,
     ) -> Result<Value, InterpreterError> {
-        let prototype = self.ensure_builtin_prototype("Error")?;
-        let error_id = self.alloc_object_with_prototype(Some(prototype))?;
-        self.initialize_error_like_object(error_id, "Error", message.to_string())?;
-        self.set_object_property(error_id, "code".to_string(), Value::str(code))?;
-        Ok(Value::Object(error_id))
+        self.construct_node_error("Error", code, message.to_string())
     }
 
     /// Internal `_write` for the bounded PassThrough identity. Forwarding is
@@ -5638,11 +5634,7 @@ impl InterpreterCore {
                             got: "null".to_string(),
                         })?;
                     if let Value::Object(error_id) = error {
-                        self.set_object_property(
-                            error_id,
-                            "code".to_string(),
-                            Value::str("ERR_STREAM_NULL_VALUES"),
-                        )?;
+                        self.show_error_code(error_id, "ERR_STREAM_NULL_VALUES")?;
                     }
                     self.record_readable_to_array_failure(object_id, error, observed.clone(), false)
                 } else {

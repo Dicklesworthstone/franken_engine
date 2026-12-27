@@ -1212,7 +1212,7 @@ fn hostcall_module_require_rejects_non_string_specifier() {
     assert!(matches!(
         err,
         InterpreterError::RequireSpecifierNotString { got }
-            if got == "number"
+            if got == "type number (7)"
     ));
 }
 

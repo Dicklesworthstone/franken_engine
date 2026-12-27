@@ -642,11 +642,17 @@ impl InterpreterCore {
         let label = self.cipher_label(id, &given)?;
         let Some(CryptoObjectState::CipherActive { cipher, .. }) = self.crypto_objects.get(&id)
         else {
-            return Err(self.key_error(
-                &label,
+            // Node's C++ side throws this one: the text does not show the code.
+            let label = self.crypto_error_label(&label)?;
+            return Err(self.crypto_throw_error_with(
                 "Error",
-                "ERR_CRYPTO_INVALID_STATE",
-                "Invalid state",
+                "Invalid state".to_string(),
+                &label,
+                MEMORY_ESTIMATE_HEAP_OBJECT_BASE_BYTES,
+                |core, error, _| {
+                    let code = Value::str("ERR_CRYPTO_INVALID_STATE");
+                    core.set_object_property(error, "code".to_string(), code)
+                },
             ));
         };
         let withheld = cipher.withheld.len();

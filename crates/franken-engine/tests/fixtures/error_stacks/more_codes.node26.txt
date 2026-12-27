@@ -1,0 +1,135 @@
+randomInt nothing => TypeError ERR_INVALID_ARG_TYPE | TypeError [ERR_INVALID_ARG_TYPE]: The "max" argument must be a safe integer. Received undefined
+randomInt string => TypeError ERR_INVALID_ARG_TYPE | TypeError [ERR_INVALID_ARG_TYPE]: The "max" argument must be a safe integer. Received type string ('a')
+randomInt half => TypeError ERR_INVALID_ARG_TYPE | TypeError [ERR_INVALID_ARG_TYPE]: The "max" argument must be a safe integer. Received type number (1.5)
+randomInt min => TypeError ERR_INVALID_ARG_TYPE | TypeError [ERR_INVALID_ARG_TYPE]: The "min" argument must be a safe integer. Received type string ('a')
+randomInt max => TypeError ERR_INVALID_ARG_TYPE | TypeError [ERR_INVALID_ARG_TYPE]: The "max" argument must be a safe integer. Received type string ('a')
+randomInt zero => RangeError ERR_OUT_OF_RANGE | RangeError [ERR_OUT_OF_RANGE]: The value of "max" is out of range. It must be greater than the value of "min" (0). Received 0
+randomInt equal => RangeError ERR_OUT_OF_RANGE | RangeError [ERR_OUT_OF_RANGE]: The value of "max" is out of range. It must be greater than the value of "min" (5). Received 5
+randomInt far => RangeError ERR_OUT_OF_RANGE | RangeError [ERR_OUT_OF_RANGE]: The value of "max" is out of range. It must be <= 281474976710655. Received 281_474_976_710_656
+randomInt far apart => RangeError ERR_OUT_OF_RANGE | RangeError [ERR_OUT_OF_RANGE]: The value of "max - min" is out of range. It must be <= 281474976710655. Received 281_474_976_710_661
+randomInt callback => TypeError ERR_INVALID_ARG_TYPE | TypeError [ERR_INVALID_ARG_TYPE]: The "callback" argument must be of type function. Received type number (5)
+randomInt null callback => TypeError ERR_INVALID_ARG_TYPE | TypeError [ERR_INVALID_ARG_TYPE]: The "max" argument must be a safe integer. Received null
+randomInt callback before range => TypeError ERR_INVALID_ARG_TYPE | TypeError [ERR_INVALID_ARG_TYPE]: The "callback" argument must be of type function. Received type number (5)
+hash.update after digest => Error ERR_CRYPTO_HASH_FINALIZED | Error [ERR_CRYPTO_HASH_FINALIZED]: Digest already called
+sign.update after sign => TypeError ERR_INVALID_ARG_TYPE | TypeError [ERR_INVALID_ARG_TYPE]: The "data" argument must be of type string or an instance of Buffer, TypedArray, or DataView. Received type number (1)
+createHmac key first => TypeError ERR_INVALID_ARG_TYPE | TypeError [ERR_INVALID_ARG_TYPE]: The "key" argument must be of type string or an instance of ArrayBuffer, Buffer, TypedArray, DataView, KeyObject, or CryptoKey. Received type number (1)
+createHmac no key => TypeError ERR_INVALID_ARG_TYPE | TypeError [ERR_INVALID_ARG_TYPE]: The "key" argument must be of type string or an instance of ArrayBuffer, Buffer, TypedArray, DataView, KeyObject, or CryptoKey. Received undefined
+pbkdf2 function as digest => TypeError ERR_INVALID_ARG_TYPE | TypeError [ERR_INVALID_ARG_TYPE]: The "digest" argument must be of type string. Received undefined
+pbkdf2 digest or callback => TypeError ERR_INVALID_ARG_TYPE | TypeError [ERR_INVALID_ARG_TYPE]: The "callback" argument must be of type function. Received undefined
+pbkdf2Sync digest last => RangeError ERR_OUT_OF_RANGE | RangeError [ERR_OUT_OF_RANGE]: The value of "iterations" is out of range. It must be >= 1 && <= 2147483647. Received 0
+scryptSync maxmem exact => gives object
+scryptSync maxmem one less => RangeError ERR_CRYPTO_INVALID_SCRYPT_PARAMS | RangeError: Invalid scrypt params: error:030000AC:digital envelope routines::memory limit exceeded
+scryptSync N for r => RangeError ERR_CRYPTO_INVALID_SCRYPT_PARAMS | RangeError: Invalid scrypt params: error:030000AC:digital envelope routines::memory limit exceeded
+scryptSync p for r => RangeError ERR_CRYPTO_INVALID_SCRYPT_PARAMS | RangeError: Invalid scrypt params: error:030000AC:digital envelope routines::memory limit exceeded
+scrypt callback before memory => TypeError ERR_INVALID_ARG_TYPE | TypeError [ERR_INVALID_ARG_TYPE]: The "callback" argument must be of type function. Received type number (5)
+scrypt options before callback => TypeError ERR_INVALID_ARG_TYPE | TypeError [ERR_INVALID_ARG_TYPE]: The "N" argument must be of type number. Received type string ('a')
+sign key zero => Error ERR_CRYPTO_SIGN_KEY_REQUIRED | Error [ERR_CRYPTO_SIGN_KEY_REQUIRED]: No key provided to sign
+verify no key => TypeError undefined | TypeError: Cannot read properties of undefined (reading 'padding')
+verify text signature => Error ERR_OSSL_UNSUPPORTED | Error: error:1E08010C:DECODER routines::unsupported
+verify storage signature => Error ERR_OSSL_UNSUPPORTED | Error: error:1E08010C:DECODER routines::unsupported
+sign algorithm null => TypeError ERR_INVALID_ARG_TYPE | TypeError [ERR_INVALID_ARG_TYPE]: The "data" argument must be of type string or an instance of ArrayBuffer, Buffer, TypedArray, or DataView. Received type number (1)
+getPriority => TypeError ERR_INVALID_ARG_TYPE | TypeError [ERR_INVALID_ARG_TYPE]: The "pid" argument must be of type number. Received type string ('a')
+getPriority far => RangeError ERR_OUT_OF_RANGE | RangeError [ERR_OUT_OF_RANGE]: The value of "pid" is out of range. It must be >= -2147483648 && <= 2147483647. Received 1_099_511_627_776
+setPriority => RangeError ERR_OUT_OF_RANGE | RangeError [ERR_OUT_OF_RANGE]: The value of "priority" is out of range. It must be >= -20 && <= 19. Received 1000
+setPriority half => RangeError ERR_OUT_OF_RANGE | RangeError [ERR_OUT_OF_RANGE]: The value of "priority" is out of range. It must be an integer. Received 1.5
+generateKeyPairSync => TypeError ERR_INVALID_ARG_TYPE | TypeError [ERR_INVALID_ARG_TYPE]: The "type" argument must be of type string. Received type number (5)
+write empty encoding => gives number
+write offset => RangeError ERR_OUT_OF_RANGE | RangeError [ERR_OUT_OF_RANGE]: The value of "offset" is out of range. It must be >= 0 && <= 4. Received 9
+write offset half => RangeError ERR_OUT_OF_RANGE | RangeError [ERR_OUT_OF_RANGE]: The value of "offset" is out of range. It must be an integer. Received 1.5
+write length far => RangeError ERR_OUT_OF_RANGE | RangeError [ERR_OUT_OF_RANGE]: The value of "length" is out of range. It must be >= 0 && <= 4. Received 9
+write length below => RangeError ERR_OUT_OF_RANGE | RangeError [ERR_OUT_OF_RANGE]: The value of "length" is out of range. It must be >= 0 && <= 4. Received -1
+copy floor => RangeError ERR_OUT_OF_RANGE | RangeError [ERR_OUT_OF_RANGE]: The value of "targetStart" is out of range. It must be >= 0. Received -1
+copy unsafe => RangeError ERR_OUT_OF_RANGE | RangeError [ERR_OUT_OF_RANGE]: The value of "targetStart" is out of range. It must be >= 0. Received -1_152_921_504_606_847_000
+copy symbol => TypeError undefined | TypeError: Cannot convert a Symbol value to a number
+copy into words => gives number
+copy into words, start => gives number
+0 1 -1 0
+compare empty => gives undefined
+Buffer.compare second first => TypeError ERR_INVALID_ARG_TYPE | TypeError [ERR_INVALID_ARG_TYPE]: The "buf1" argument must be an instance of Buffer or Uint8Array. Received type number (1)
+btoa throws DOMException true  5 | InvalidCharacterError: Invalid character
+clone function throws DOMException true  25 | DataCloneError: () => 1 could not be cloned.
+clone, transferred twice throws DOMException true  25 | DataCloneError: Transfer list contains duplicate ArrayBuffer
+clone buffer throws DOMException true  25 | DataCloneError: An ArrayBuffer is detached and could not be cloned.
+clone view gives 1
+clone weakref throws DOMException true  25 | DataCloneError: #<WeakRef> could not be cloned.
+clone url throws DOMException true  25 | DataCloneError: Cannot clone object of unsupported type.
+clone params throws DOMException true  25 | DataCloneError: Cannot clone object of unsupported type.
+clone headers throws DOMException true  25 | DataCloneError: Cannot clone object of unsupported type.
+clone request throws DOMException true  25 | DataCloneError: Cannot clone object of unsupported type.
+clone response throws DOMException true  25 | DataCloneError: Cannot clone object of unsupported type.
+transfer number throws TypeError false code ERR_INVALID_ARG_TYPE | TypeError: Failed to execute 'structuredClone': transfer in Options[0] is not an object.
+transfer second throws TypeError false code ERR_INVALID_ARG_TYPE | TypeError: Failed to execute 'structuredClone': transfer in Options[1] is not an object.
+transfer object throws DOMException true  25 | DataCloneError: Found invalid value in transferList.
+transfer view throws DOMException true  25 | DataCloneError: Found invalid value in transferList.
+transfer shared throws DOMException true  25 | DataCloneError: Found invalid value in transferList.
+transfer detached throws DOMException true  25 | DataCloneError: Cannot transfer object of unsupported type.
+transfer no list throws TypeError false code ERR_INVALID_ARG_TYPE | TypeError: Failed to execute 'structuredClone': transfer in Options cannot be converted to sequence.
+transfer no iterator throws TypeError false code ERR_INVALID_ARG_TYPE | TypeError: Failed to execute 'structuredClone': transfer in Options cannot be converted to sequence.
+transfer null throws TypeError false code ERR_INVALID_ARG_TYPE | TypeError: Failed to execute 'structuredClone': transfer in Options cannot be converted to sequence.
+clone options throws TypeError false code ERR_INVALID_ARG_TYPE | TypeError: Failed to execute 'structuredClone': Options cannot be converted to a dictionary
+clone fixed throws DOMException true  25 | DataCloneError: An ArrayBuffer is detached and could not be cloned.
+clone tracking throws DOMException true  25 | DataCloneError: An ArrayBuffer is detached and could not be cloned.
+clone node throws DOMException true  25 | DataCloneError: An ArrayBuffer is detached and could not be cloned.
+clone data throws DOMException true  25 | DataCloneError: An ArrayBuffer is detached and could not be cloned.
+clone short view throws DOMException true  25 | DataCloneError: [object Object] could not be cloned.
+clone short buffer throws DOMException true  25 | DataCloneError: [object Object] could not be cloned.
+clone short data view throws DOMException true  25 | DataCloneError: #<DataView> could not be cloned.
+clone form throws DOMException true  25 | DataCloneError: Cannot clone object of unsupported type.
+clone form with a property throws DOMException true  25 | DataCloneError: Cannot clone object of unsupported type.
+clone registry throws DOMException true  25 | DataCloneError: #<FinalizationRegistry> could not be cloned.
+clone segments throws DOMException true  25 | DataCloneError: #<Object> could not be cloned.
+clone NumberFormat throws DOMException true  25 | DataCloneError: #<NumberFormat> could not be cloned.
+clone DateTimeFormat throws DOMException true  25 | DataCloneError: #<DateTimeFormat> could not be cloned.
+clone Collator throws DOMException true  25 | DataCloneError: #<Collator> could not be cloned.
+clone PluralRules throws DOMException true  25 | DataCloneError: #<PluralRules> could not be cloned.
+clone ListFormat throws DOMException true  25 | DataCloneError: #<ListFormat> could not be cloned.
+clone RelativeTimeFormat throws DOMException true  25 | DataCloneError: #<RelativeTimeFormat> could not be cloned.
+clone Segmenter throws DOMException true  25 | DataCloneError: #<Segmenter> could not be cloned.
+clone an object made of FormData gives {"a":1}
+transfer iterator 5 throws TypeError false code ERR_INVALID_ARG_TYPE | TypeError: Failed to execute 'structuredClone': transfer in Options cannot be converted to sequence.
+transfer iterator null throws TypeError false code ERR_INVALID_ARG_TYPE | TypeError: Failed to execute 'structuredClone': transfer in Options cannot be converted to sequence.
+transfer gives 5 throws TypeError false code ERR_INVALID_ARG_TYPE | TypeError: Failed to execute 'structuredClone': transfer in Options cannot be converted to sequence.
+transfer gives null throws TypeError false code ERR_INVALID_ARG_TYPE | TypeError: Failed to execute 'structuredClone': transfer in Options cannot be converted to sequence.
+transfer gives {} throws TypeError false code ERR_INVALID_ARG_TYPE | TypeError: Failed to execute 'structuredClone': transfer in Options cannot be converted to sequence.
+transfer next is 5 throws TypeError false code ERR_INVALID_ARG_TYPE | TypeError: Failed to execute 'structuredClone': transfer in Options cannot be converted to sequence.
+transfer next gives 5 throws TypeError false code ERR_INVALID_ARG_TYPE | TypeError: Failed to execute 'structuredClone': transfer in Options cannot be converted to sequence.
+transfer next throws throws RangeError false  undefined | RangeError: mine
+transfer done at once gives 1
+transfer function throws TypeError false code ERR_INVALID_ARG_TYPE | TypeError: Failed to execute 'structuredClone': transfer in Options cannot be converted to sequence.
+escape object gives a%20b
+escape array gives a%20b%2C1
+escape symbol throws TypeError false  undefined | TypeError: Cannot convert a Symbol value to a string
+escape object that throws throws Error false  undefined | Error: mine
+unescape object gives a b
+read a
+params, symbol key throws TypeError false  undefined | TypeError: Cannot convert a Symbol value to a string
+params, hidden symbol key gives a=1
+decoder label object gives utf-16le
+decoder label array gives windows-1252
+decoder label object that throws throws Error false  undefined | Error: mine
+copy to an object gives 2006162
+copy to DataView gives 2 000062630000
+copy to Float64Array gives 2 0062630000000000
+copy to ArrayBuffer throws TypeError false code ERR_INVALID_ARG_TYPE | TypeError [ERR_INVALID_ARG_TYPE]: The "target" argument must be an instance of Buffer or Uint8Array. Received an instance of ArrayBuffer
+copy to Array throws TypeError false code ERR_INVALID_ARG_TYPE | TypeError [ERR_INVALID_ARG_TYPE]: The "target" argument must be an instance of Buffer or Uint8Array. Received an instance of Array
+copy from a bigint throws TypeError false  undefined | TypeError: Cannot convert a BigInt value to a number
+copy, target detached meanwhile gives 0
+clone DOMException gives AbortError, text, 20, false, undefined, true
+clone DOMException, stack gives true
+clone DOMException, tag gives [object DOMException]
+clone DOMException, own name gives Mine, m, 0, false, undefined, true
+clone DOMException, cause gives AbortError, m, 20, false, undefined, true
+clone abort reason gives AbortError, This operation was aborted, 20, false, undefined, true
+DOMException options both gives AbortError, m, 20, true, 5, true
+DOMException options name gives AbortError, m, 20, false, undefined, true
+DOMException options empty gives undefined, m, 0, false, undefined, true
+DOMException options array gives undefined, m, 0, false, undefined, true
+DOMException options null gives null, m, 0, false, undefined, true
+DOMException options undefined gives Error, m, 0, false, undefined, true
+DOMException options number gives 5, m, 0, false, undefined, true
+DOMException options undefined cause gives A, m, 0, true, undefined, true
+DOMException options inherited gives I, m, 0, true, up, true
+DOMException options symbol name throws TypeError false  undefined | TypeError: Cannot convert a Symbol value to a string
+DOMException options name that throws throws Error false  undefined | Error: mine
+DOMException options cause that throws throws Error false  undefined | Error: mine
+DOMException order gives name,message,text,cause N, x, 0, true, 1, true

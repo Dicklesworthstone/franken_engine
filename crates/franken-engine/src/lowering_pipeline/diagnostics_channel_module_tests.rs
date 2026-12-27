@@ -58,7 +58,7 @@ fn every_realm_dependency_is_declared_and_pristine_cached_syntax_is_preserved() 
     let mut protected = module_source(&expected, PureModule::DiagnosticsChannel).unwrap();
     assert_eq!(
         super::tests::free_names(&mut protected),
-        BTreeSet::from(["globalThis".into()])
+        BTreeSet::from(["globalThis".into(), NODE_ERROR_INTRINSIC.into()])
     );
     assert_eq!(
         parse_module_source(PureModule::DiagnosticsChannel).unwrap(),

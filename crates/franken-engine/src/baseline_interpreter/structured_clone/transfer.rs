@@ -64,6 +64,8 @@ impl FixedTransferViews {
     }
 }
 
+const NOT_TRANSFERABLE: &str = "Found invalid value in transferList.";
+
 impl InterpreterCore {
     pub(super) fn structured_clone_with_transfer(
         &mut self,
@@ -97,16 +99,18 @@ impl InterpreterCore {
             match self.plain_buffer_receiver(&Value::Object(source), false, "structuredClone") {
                 Ok(_) => {}
                 Err(InterpreterError::TypeError { .. }) => {
-                    return Err(self.throw_data_clone_error("Transfer list entry", &state.label));
+                    return Err(self.throw_transfer_error(NOT_TRANSFERABLE, &state.label));
                 }
                 Err(error) => return Err(error),
             }
             if self.buffer_backing(source)?.detached {
-                return Err(self.throw_data_clone_error("Detached ArrayBuffer", &state.label));
+                let message = "Cannot transfer object of unsupported type.";
+                return Err(self.throw_transfer_error(message, &state.label));
             }
             state.reserve(self, CLONE_MEMO_ENTRY_BYTES)?;
             if !state.transfer_sources.insert(source) {
-                return Err(self.throw_data_clone_error("Duplicate ArrayBuffer", &state.label));
+                let message = "Transfer list contains duplicate ArrayBuffer";
+                return Err(self.throw_transfer_error(message, &state.label));
             }
         }
 
@@ -143,7 +147,8 @@ impl InterpreterCore {
                 .label
                 .join(&self.structured_clone_object_label(source));
             if self.buffer_backing(source)?.detached {
-                return Err(self.throw_data_clone_error("Detached ArrayBuffer", &state.label));
+                let what = "An ArrayBuffer is detached and";
+                return Err(self.throw_data_clone_error(what, &state.label));
             }
         }
         for &source in &sources {
@@ -228,13 +233,19 @@ impl InterpreterCore {
             return Ok(Vec::new());
         }
         if !source.is_object_like() {
-            return Err(
-                self.clone_transfer_type_error("transfer cannot be converted to a sequence")
-            );
+            return Err(self.no_transfer_sequence());
         }
         let backing = self.iterator_carrier_backing_id(&source, "clone transfer list")?;
         let method = match backing {
-            Some(backing) => self.lookup_symbol_iterator_method(module, backing, source.clone())?,
+            Some(backing) => {
+                match self.lookup_symbol_iterator_method(module, backing, source.clone()) {
+                    Err(InterpreterError::TypeError { .. }) => {
+                        self.clone_transfer_observe(state);
+                        return Err(self.no_transfer_function("V?.[SymbolIterator]"));
+                    }
+                    method => method?,
+                }
+            }
             None => None,
         };
         self.clone_transfer_observe(state);
@@ -266,7 +277,20 @@ impl InterpreterCore {
                     Some(state.label.clone()),
                 )?;
                 state.label = state.label.join(&label);
+                if !iterator.is_object_like() {
+                    return Err(self.no_transfer_sequence());
+                }
                 let init = self.prepare_custom_iterator_result(module, iterator)?;
+                self.clone_transfer_observe(state);
+                match &init.next_method {
+                    Some(Value::Undefined | Value::Null) => {
+                        return Err(self.no_transfer_sequence());
+                    }
+                    Some(next) if !next.is_callable() => {
+                        return Err(self.no_transfer_function("iter?.next"));
+                    }
+                    _ => {}
+                }
                 self.init_iterator_from_state(source.clone(), init, IterationKind::ForOf)?
             }
         } else {
@@ -286,7 +310,7 @@ impl InterpreterCore {
                     _ => false,
                 };
             if !native {
-                return Err(self.clone_transfer_type_error("transfer is not iterable"));
+                return Err(self.no_transfer_sequence());
             }
             self.init_for_of_iterator(module, source.clone())?
         };
@@ -300,11 +324,33 @@ impl InterpreterCore {
             let held = vec![Value::Object(roots), source.clone(), iterator.clone()];
             let next = self.with_gc_nested_request(held, |core| {
                 core.advance_for_of_iterator(module, iterator.clone())
-            })?;
+            });
             self.clone_transfer_observe(state);
-            let Some(entry) = next else { break };
+            let checks_iterators = self.config.node_builtins.major() >= 24;
+            let entry = match next {
+                Ok(None) => break,
+                Ok(Some(entry)) => entry,
+                // What `next` returned is no object. Node 22 reads its
+                // `value` all the same.
+                Err(InterpreterError::TypeError { .. }) if checks_iterators => {
+                    return Err(self.no_transfer_sequence());
+                }
+                Err(InterpreterError::TypeError { .. }) => Value::Undefined,
+                Err(error) => return Err(error),
+            };
             if !entry.is_object_like() {
-                return Err(self.clone_transfer_type_error("transfer entries must be objects"));
+                return Err(if checks_iterators {
+                    let at = entries.len();
+                    self.clone_transfer_type_error(&format!(
+                        "transfer in Options[{at}] is not an object."
+                    ))
+                } else {
+                    self.throw_native_node_error(
+                        "TypeError",
+                        "ERR_INVALID_ARG_TYPE",
+                        "Value is not an object",
+                    )
+                });
             }
             if entries.len() == entries.capacity() {
                 let capacity = entries.capacity().saturating_mul(2).max(4);
@@ -332,15 +378,41 @@ impl InterpreterCore {
         for entry in entries {
             self.json_charge_work()?;
             let Value::Object(id) = entry else {
-                return Err(self.throw_data_clone_error("Transfer list entry", &state.label));
+                return Err(self.throw_transfer_error(NOT_TRANSFERABLE, &state.label));
             };
             sources.push(id);
         }
         Ok(sources)
     }
 
-    fn clone_transfer_type_error(&mut self, message: &str) -> InterpreterError {
-        self.throw_buffer_node_error("TypeError", "ERR_INVALID_ARG_TYPE", message.to_string())
+    fn clone_transfer_type_error(&mut self, what: &str) -> InterpreterError {
+        self.throw_native_node_error(
+            "TypeError",
+            "ERR_INVALID_ARG_TYPE",
+            format!("Failed to execute 'structuredClone': {what}"),
+        )
+    }
+
+    fn no_transfer_sequence(&mut self) -> InterpreterError {
+        self.clone_transfer_type_error(if self.config.node_builtins.major() >= 24 {
+            "transfer in Options cannot be converted to sequence."
+        } else {
+            "transfer in Options can not be converted to sequence."
+        })
+    }
+
+    /// `called`, a method of the iterator protocol, is no function. Node 22
+    /// calls it all the same.
+    fn no_transfer_function(&mut self, called: &str) -> InterpreterError {
+        if self.config.node_builtins.major() >= 24 {
+            self.no_transfer_sequence()
+        } else {
+            self.throw_js_error("TypeError", format!("{called} is not a function"))
+        }
+    }
+
+    fn throw_transfer_error(&mut self, message: &str, label: &Label) -> InterpreterError {
+        self.throw_dom_exception(message, "DataCloneError", label.clone())
     }
 
     fn clone_transfer_observe(&self, state: &mut CloneState) {

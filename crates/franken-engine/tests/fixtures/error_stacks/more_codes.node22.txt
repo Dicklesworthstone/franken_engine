@@ -1,0 +1,15 @@
+28	verify text signature => TypeError ERR_INVALID_ARG_TYPE | TypeError [ERR_INVALID_ARG_TYPE]: The "signature" argument must be an instance of Buffer, TypedArray, or DataView. Received type string ('a')
+29	verify storage signature => TypeError ERR_INVALID_ARG_TYPE | TypeError [ERR_INVALID_ARG_TYPE]: The "signature" argument must be an instance of Buffer, TypedArray, or DataView. Received an instance of ArrayBuffer
+60	transfer number throws TypeError false code ERR_INVALID_ARG_TYPE | TypeError: Value is not an object
+61	transfer second throws TypeError false code ERR_INVALID_ARG_TYPE | TypeError: Value is not an object
+66	transfer no list throws TypeError false code ERR_INVALID_ARG_TYPE | TypeError: Failed to execute 'structuredClone': transfer in Options can not be converted to sequence.
+67	transfer no iterator throws TypeError false code ERR_INVALID_ARG_TYPE | TypeError: Failed to execute 'structuredClone': transfer in Options can not be converted to sequence.
+68	transfer null throws TypeError false code ERR_INVALID_ARG_TYPE | TypeError: Failed to execute 'structuredClone': transfer in Options can not be converted to sequence.
+89	transfer iterator 5 throws TypeError false  undefined | TypeError: V?.[SymbolIterator] is not a function
+90	transfer iterator null throws TypeError false code ERR_INVALID_ARG_TYPE | TypeError: Failed to execute 'structuredClone': transfer in Options can not be converted to sequence.
+91	transfer gives 5 throws TypeError false code ERR_INVALID_ARG_TYPE | TypeError: Failed to execute 'structuredClone': transfer in Options can not be converted to sequence.
+92	transfer gives null throws TypeError false code ERR_INVALID_ARG_TYPE | TypeError: Failed to execute 'structuredClone': transfer in Options can not be converted to sequence.
+93	transfer gives {} throws TypeError false code ERR_INVALID_ARG_TYPE | TypeError: Failed to execute 'structuredClone': transfer in Options can not be converted to sequence.
+94	transfer next is 5 throws TypeError false  undefined | TypeError: iter?.next is not a function
+95	transfer next gives 5 throws TypeError false code ERR_INVALID_ARG_TYPE | TypeError: Value is not an object
+98	transfer function throws TypeError false code ERR_INVALID_ARG_TYPE | TypeError: Failed to execute 'structuredClone': transfer in Options can not be converted to sequence.

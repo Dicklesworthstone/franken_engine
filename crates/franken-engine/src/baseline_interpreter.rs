@@ -107,6 +107,7 @@ mod module_integrity;
 mod module_linking;
 mod native_program_cache;
 mod native_readable;
+mod node_errors;
 #[cfg(target_os = "linux")]
 pub(crate) use native_program_cache::PreparedModuleStore;
 mod wasm_filesystem;
@@ -4648,6 +4649,9 @@ pub enum BuiltinFunctionKind {
     CryptoStreamSetter,
     /// `Intl.supportedValuesOf` (ECMA-402 8.3.2). Append only.
     IntlSupportedValuesOf,
+    /// `toString` of an error that shows its `code`, which `module_specifier`
+    /// is.
+    NodeErrorToString,
 }
 
 /// Annex B B.2.2.2-14: each String HTML method's tag and attribute name.
@@ -6838,7 +6842,8 @@ impl BuiltinFunction {
                 .as_deref()
                 .and_then(prototype_getters::prototype_getter_entry)
                 .map_or("get", |(_, _, name)| name),
-            BuiltinFunctionKind::ErrorPrototypeToString => "toString",
+            BuiltinFunctionKind::ErrorPrototypeToString
+            | BuiltinFunctionKind::NodeErrorToString => "toString",
             BuiltinFunctionKind::ErrorCaptureStackTrace => "captureStackTrace",
             BuiltinFunctionKind::ErrorIsError => "isError",
             BuiltinFunctionKind::ArrayBufferSlice => "slice",
@@ -7305,6 +7310,7 @@ impl BuiltinFunction {
             | K::NativeWebConstructorGetter
             | K::ErrorStackGetter
             | K::CallSiteMethod
+            | K::NodeErrorToString
             | K::ThrowTypeError => Some(0),
             _ => None,
         };

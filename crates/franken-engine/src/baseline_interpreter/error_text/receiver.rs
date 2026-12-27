@@ -200,9 +200,17 @@ impl InterpreterCore {
             | "TextDecoder"
             | "URLSearchParams"
             | "branded URLSearchParams" => format!(
-                "Value of \"this\" must be of type {}",
+                "{}{}",
+                node_errors::WRONG_THIS,
                 owner.strip_prefix("branded ").unwrap_or(owner)
             ),
+            "TextEncoder" if self.config.node_builtins.major() < 26 => {
+                format!("{}{owner}", node_errors::WRONG_THIS)
+            }
+            "AbortController" | "TextEncoder" if getter => format!(
+                "Cannot read private member #{method} from an object whose class did not declare it"
+            ),
+            "TextEncoder" => "Receiver must be an instance of class TextEncoder".to_string(),
             "Response" => "Illegal invocation".to_string(),
             "ArrayBuffer"
             | "DataView"

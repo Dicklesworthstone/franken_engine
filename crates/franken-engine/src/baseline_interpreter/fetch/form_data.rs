@@ -24,7 +24,7 @@ fn invalid_form_snapshot() -> InterpreterError {
 }
 
 impl InterpreterCore {
-    pub(super) fn is_authenticated_form_data(
+    pub(in crate::baseline_interpreter) fn is_authenticated_form_data(
         &mut self,
         module: Option<&Ir3Module>,
         value: &Value,

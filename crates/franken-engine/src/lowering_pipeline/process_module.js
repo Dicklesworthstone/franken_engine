@@ -246,7 +246,7 @@
     if (typeof warning === 'string') {
       warning = new Error(warning);
       warning.name = type || 'Warning';
-      if (typeof code === 'string') warning.code = code;
+      if (typeof code === 'string') warning['code'] = code;
       if (typeof detail === 'string') warning.detail = detail;
     } else if (!(warning instanceof Error)) {
       throw wrongType('warning', 'of type string or an instance of Error', warning);

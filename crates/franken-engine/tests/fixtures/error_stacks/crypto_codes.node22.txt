@@ -1,0 +1,5 @@
+2	generateKeyPairSync options null => TypeError undefined | TypeError: Cannot destructure property 'publicKeyEncoding' of 'options' as it is null.
+7	scrypt pair => Error ERR_CRYPTO_SCRYPT_INVALID_PARAMETER | Error [ERR_CRYPTO_SCRYPT_INVALID_PARAMETER]: Invalid scrypt parameter
+9	scrypt pair, bad second => Error ERR_CRYPTO_SCRYPT_INVALID_PARAMETER | Error [ERR_CRYPTO_SCRYPT_INVALID_PARAMETER]: Invalid scrypt parameter
+11	scrypt three pairs => Error ERR_CRYPTO_SCRYPT_INVALID_PARAMETER | Error [ERR_CRYPTO_SCRYPT_INVALID_PARAMETER]: Invalid scrypt parameter
+24	verify key first => TypeError ERR_INVALID_ARG_TYPE | TypeError [ERR_INVALID_ARG_TYPE]: The "signature" argument must be an instance of Buffer, TypedArray, or DataView. Received type number (5)

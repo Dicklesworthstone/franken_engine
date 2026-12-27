@@ -29,7 +29,8 @@ fn readline_source_uses_only_declared_globals_and_shared_private_dependencies() 
             "globalThis",
             EVENTS_MODULE_BINDING,
             STRING_DECODER_MODULE_BINDING,
-            "%NodeBuiltinMajor"
+            "%NodeBuiltinMajor",
+            NODE_ERROR_INTRINSIC,
         ]
         .into_iter()
         .map(str::to_string)

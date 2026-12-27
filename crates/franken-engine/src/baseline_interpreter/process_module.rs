@@ -579,7 +579,7 @@ impl InterpreterCore {
             return Ok(reason);
         }
         let shown = self.value_in_message(module, &reason);
-        let error = self.construct_buffer_node_error(
+        let error = self.construct_native_node_error(
             "Error",
             "ERR_UNHANDLED_REJECTION",
             format!(

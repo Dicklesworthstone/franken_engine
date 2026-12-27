@@ -22,6 +22,12 @@ const values = {
 };
 for (const key of Object.keys(values)) say(`emit ${key}`, () => new EventEmitter().emit('error', values[key]));
 say('emit broken', () => new EventEmitter().emit('error', new Broken()));
+class Told extends Broken { toString() { return 'told'; } }
+say('emit broken, own text', () => new EventEmitter().emit('error', new Told()));
+class Primitive extends Broken { [Symbol.toPrimitive](hint) { return `as ${hint}`; } }
+say('emit broken, toPrimitive', () => new EventEmitter().emit('error', new Primitive()));
+class Mute extends Broken { toString() { throw new RangeError('no text'); } }
+say('emit broken, no text', () => new EventEmitter().emit('error', new Mute()));
 say('emit none', () => new EventEmitter().emit('error'));
 say('emit two', () => new EventEmitter().emit('error', 'a', 'b'));
 say('emit error', () => new EventEmitter().emit('error', new RangeError('r')));

@@ -678,6 +678,8 @@ fn hostcall_use(tag: &str) -> BuiltinUse {
             | "builtin:ReflectDeleteProperty"
             | "builtin:ObjectSetPrototypeOf"
             | "builtin:ReflectSetPrototypeOf"
+            // An error that a module of the engine has just made, and a code.
+            | "builtin:NodeError"
             | "builtin:ClassDefineField"
             | "builtin:ObjectLiteralNamedEntry" => BuiltinUse::Stores(2),
             "builtin:SetPrototypeClear"
@@ -1018,6 +1020,7 @@ fn builtin_use(builtin: &BuiltinFunction) -> BuiltinUse {
         | K::ObjectPrototypeToString
         | K::ObjectPrototypeIsPrototypeOf
         | K::ErrorPrototypeToString
+        | K::NodeErrorToString
         | K::FunctionPrototypeToString
         | K::RegExpPrototypeToString
         | K::SymbolPrototypeToString

@@ -2185,7 +2185,7 @@ pub(in crate::baseline_interpreter) mod active_builtin_regressions {
         let args = RegRange { start: 0, count: 1 };
         core.config.max_total_memory_bytes = core.estimated_memory_bytes();
         assert!(matches!(
-            core.buffer_copy(Value::Object(source), args),
+            core.buffer_copy(&halted_test_module(), Value::Object(source), args),
             Err(InterpreterError::MemoryBudgetExceeded { .. })
         ));
         assert_eq!(core.binary_storage_label(target), Label::Public);
@@ -2193,7 +2193,8 @@ pub(in crate::baseline_interpreter) mod active_builtin_regressions {
             .unwrap();
         core.config.max_total_memory_bytes = u64::MAX;
         assert_eq!(
-            core.buffer_copy(Value::Object(source), args).unwrap(),
+            core.buffer_copy(&halted_test_module(), Value::Object(source), args)
+                .unwrap(),
             Value::Int(4)
         );
         assert_eq!(core.binary_storage_label(target), label);

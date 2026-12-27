@@ -689,7 +689,7 @@ impl InterpreterCore {
                     .map(|ascii| ascii.into_owned())
             };
             legacy_url::parse(text, slashes_denote_host, &to_ascii).map_err(|error| match error {
-                legacy_url::LegacyUrlError::InvalidUrl => core.throw_invalid_url_error(text),
+                legacy_url::LegacyUrlError::InvalidUrl => core.throw_shown_invalid_url_error(text),
                 legacy_url::LegacyUrlError::InvalidPort => core.throw_legacy_url_type_error(
                     "ERR_INVALID_ARG_VALUE",
                     format!("The argument 'url' {text}. Received 'Invalid port in url'"),

@@ -2012,27 +2012,35 @@ impl InterpreterCore {
         }
     }
 
-    pub(super) fn construct_node_invalid_url_error(
-        &mut self,
-        input: &str,
-    ) -> Result<Value, InterpreterError> {
-        let prototype = self.ensure_builtin_prototype("TypeError")?;
-        let error_id = self.alloc_object_with_prototype(Some(prototype))?;
-        self.initialize_error_like_object(error_id, "TypeError", format!("Invalid URL: {input}"))?;
-        self.set_object_property(error_id, "code".to_string(), Value::str("ERR_INVALID_URL"))?;
-        Ok(Value::Object(error_id))
+    /// The error of `new URL`, which Node makes in native code.
+    pub(super) fn throw_invalid_url_error(&mut self, input: &str) -> InterpreterError {
+        let made = self.construct_native_node_error("TypeError", "ERR_INVALID_URL", "Invalid URL");
+        self.throw_about_url(made, input, None)
     }
 
-    pub(super) fn throw_invalid_url_error(&mut self, input: &str) -> InterpreterError {
-        let thrown = match self.construct_node_invalid_url_error(input) {
-            Ok(value) => value,
-            Err(error) => return error,
-        };
-        self.pending_exception = Some(thrown.clone());
-        self.pending_exception_label = Label::Public;
-        InterpreterError::UncaughtException {
-            value: self.uncaught_exception_description(&thrown),
-        }
+    /// The error of the `href` setter and of `url.parse`, which shows its code.
+    pub(super) fn throw_shown_invalid_url_error(&mut self, input: &str) -> InterpreterError {
+        let made =
+            self.construct_node_error("TypeError", "ERR_INVALID_URL", "Invalid URL".to_string());
+        self.throw_about_url(made, input, None)
+    }
+
+    fn throw_about_url(
+        &mut self,
+        made: Result<Value, InterpreterError>,
+        input: &str,
+        base: Option<&str>,
+    ) -> InterpreterError {
+        let made = made.and_then(|error| {
+            if let Value::Object(id) = &error {
+                self.set_object_property(*id, "input".to_string(), Value::str(input))?;
+                if let Some(base) = base {
+                    self.set_object_property(*id, "base".to_string(), Value::str(base))?;
+                }
+            }
+            Ok(error)
+        });
+        self.throw_made_error(made)
     }
 
     pub(super) fn parse_whatwg_url(
@@ -2040,14 +2048,15 @@ impl InterpreterCore {
         input: &str,
         base: Option<&str>,
     ) -> Result<Url, InterpreterError> {
-        if let Some(base) = base {
-            let parsed_base = Url::parse(base).map_err(|_| self.throw_invalid_url_error(base))?;
-            parsed_base
-                .join(input)
-                .map_err(|_| self.throw_invalid_url_error(input))
-        } else {
-            Url::parse(input).map_err(|_| self.throw_invalid_url_error(input))
-        }
+        let parsed = match base {
+            Some(base) => Url::parse(base).and_then(|base| base.join(input)),
+            None => Url::parse(input),
+        };
+        parsed.map_err(|_| {
+            let made =
+                self.construct_native_node_error("TypeError", "ERR_INVALID_URL", "Invalid URL");
+            self.throw_about_url(made, input, base)
+        })
     }
 
     pub(super) fn throw_legacy_url_type_error(
@@ -2055,14 +2064,7 @@ impl InterpreterCore {
         code: &str,
         message: String,
     ) -> InterpreterError {
-        let thrown = (|| {
-            let prototype = self.ensure_builtin_prototype("TypeError")?;
-            let error_id = self.alloc_object_with_prototype(Some(prototype))?;
-            self.initialize_error_like_object(error_id, "TypeError", message)?;
-            self.set_object_property(error_id, "code".to_string(), Value::str(code))?;
-            Ok::<Value, InterpreterError>(Value::Object(error_id))
-        })();
-        let thrown = match thrown {
+        let thrown = match self.construct_node_error("TypeError", code, message) {
             Ok(value) => value,
             Err(error) => return error,
         };
@@ -2521,9 +2523,20 @@ impl InterpreterCore {
         let iterable = match backing {
             _ if matches!(init, Value::Iterator(_) | Value::Generator(_)) => true,
             None => false,
-            Some(object) if self.array_from_has_explicit_iterator(object)? => self
-                .lookup_symbol_iterator_method(module, object, init.clone())?
-                .is_some(),
+            Some(object) if self.array_from_has_explicit_iterator(object)? => {
+                match self.lookup_symbol_iterator_method(module, object, init.clone()) {
+                    Err(InterpreterError::TypeError { .. }) => {
+                        self.observe_collection_seed_label(label);
+                        let error = self.throw_buffer_node_error(
+                            "TypeError",
+                            "ERR_ARG_NOT_ITERABLE",
+                            "Query pairs must be iterable".to_string(),
+                        );
+                        return Err(self.error_about(label, error));
+                    }
+                    method => method?.is_some(),
+                }
+            }
             Some(object) => {
                 let map = self.collection_storage_id(object, "Map");
                 let set = self.collection_storage_id(object, "Set");
@@ -2562,7 +2575,14 @@ impl InterpreterCore {
         // A later key whose name converts to an earlier one's (lone
         // surrogates become U+FFFD) replaces its value in place.
         let mut positions: BTreeMap<String, usize> = BTreeMap::new();
-        for key in self.proxy_own_enumerable_string_keys(module, object)? {
+        for key in self.proxy_aware_own_property_keys(module, object, 0)? {
+            let key = self.executable_property_key_from_value(&key);
+            if !self.copy_own_key_is_enumerable(module, object, &key, 0)? {
+                continue;
+            }
+            let RuntimePropertyKey::String(key) = key else {
+                return Err(Self::symbol_to_string_error());
+            };
             let value = self.proxy_aware_get_runtime_property(
                 module,
                 object,
@@ -2599,13 +2619,15 @@ impl InterpreterCore {
         label: &mut Label,
     ) -> Result<(String, String), InterpreterError> {
         if !entry.is_object_like() {
-            return Err(InterpreterError::TypeError {
-                expected: "iterable [name, value] pair in the URLSearchParams initializer"
-                    .to_string(),
-                got: entry.type_name().to_string(),
-            });
+            return Err(self.refused_query_pair(label));
         }
-        let mut items = self.collection_seed_source(module, entry)?;
+        let mut items = match self.collection_seed_source(module, entry.clone()) {
+            Err(error) if error == InterpreterError::not_iterable(&entry) => {
+                self.observe_collection_seed_label(label);
+                return Err(self.refused_query_pair(label));
+            }
+            items => items?,
+        };
         let (mut name, mut value) = (None, None);
         let mut count = 0usize;
         while let Some(item) = self.next_collection_seed(module, &mut items)? {
@@ -2619,11 +2641,14 @@ impl InterpreterCore {
         }
         match (name, value) {
             (Some(name), Some(value)) if count == 2 => Ok((name, value)),
-            _ => Err(InterpreterError::TypeError {
-                expected: "[name, value] pair of exactly two items".to_string(),
-                got: format!("{count} items"),
-            }),
+            _ => Err(self.refused_query_pair(label)),
         }
+    }
+
+    fn refused_query_pair(&mut self, label: &Label) -> InterpreterError {
+        let message = "Each query pair must be an iterable [name, value] tuple".to_string();
+        let error = self.throw_buffer_node_error("TypeError", "ERR_INVALID_TUPLE", message);
+        self.error_about(label, error)
     }
 
     /// ToString of a URLSearchParams name or value (objects through
@@ -2866,7 +2891,9 @@ impl InterpreterCore {
             "pathname" => parsed.set_path(text),
             "hash" if text.is_empty() => parsed.set_fragment(None),
             "hash" => parsed.set_fragment(Some(text.strip_prefix('#').unwrap_or(text))),
-            "href" => parsed = self.parse_whatwg_url(text, None)?,
+            "href" => {
+                parsed = Url::parse(text).map_err(|_| self.throw_shown_invalid_url_error(text))?;
+            }
             "protocol" => {
                 let _ = url::quirks::set_protocol(&mut parsed, text);
             }
@@ -3490,21 +3517,6 @@ impl InterpreterCore {
             })
     }
 
-    pub(super) fn crypto_required_string_arg(
-        &self,
-        args: RegRange,
-        index: u32,
-        expected: &str,
-    ) -> Result<JsString, InterpreterError> {
-        match self.crypto_required_arg(args, index, expected)? {
-            Value::Str(value) => Ok(value),
-            other => Err(InterpreterError::TypeError {
-                expected: expected.to_string(),
-                got: other.type_name().to_string(),
-            }),
-        }
-    }
-
     pub(super) fn crypto_diagnostic_fragment(value: &str) -> String {
         const MAX_CHARS: usize = 64;
         let mut chars = value.chars();
@@ -3556,46 +3568,6 @@ impl InterpreterCore {
         }
     }
 
-    pub(super) fn crypto_integer_arg(
-        &self,
-        value: &Value,
-        name: &str,
-        allow_zero: bool,
-    ) -> Result<usize, InterpreterError> {
-        let integer = match value {
-            Value::Int(value) if value.unsigned_abs() <= CRYPTO_MAX_SAFE_INTEGER as u64 => *value,
-            Value::Float(value)
-                if value.inner().is_finite()
-                    && value.inner().fract() == 0.0
-                    && value.inner().abs() <= CRYPTO_MAX_SAFE_INTEGER as f64 =>
-            {
-                value.inner() as i64
-            }
-            _ => {
-                return Err(InterpreterError::TypeError {
-                    expected: format!("integer crypto {name}"),
-                    got: value.type_name().to_string(),
-                });
-            }
-        };
-        let minimum = if allow_zero { 0 } else { 1 };
-        if integer < minimum {
-            return Err(InterpreterError::RangeError {
-                message: format!(
-                    "crypto {name} must be {}",
-                    if allow_zero {
-                        "non-negative"
-                    } else {
-                        "positive"
-                    }
-                ),
-            });
-        }
-        usize::try_from(integer).map_err(|_| InterpreterError::RangeError {
-            message: format!("crypto {name} exceeds host addressable range"),
-        })
-    }
-
     pub(super) fn crypto_throw_node_error(
         &mut self,
         name: &str,
@@ -3604,6 +3576,23 @@ impl InterpreterCore {
         label: &Label,
     ) -> InterpreterError {
         self.crypto_throw_node_error_with_temporary_budget(name, code, message, label, 0)
+    }
+
+    /// Throw an error of Node's C++ side. Its texts do not show the `code`, if
+    /// it has one.
+    fn crypto_throw_native_error(
+        &mut self,
+        name: &str,
+        code: Option<&str>,
+        message: impl Into<String>,
+        label: &Label,
+    ) -> InterpreterError {
+        let code_bytes = code.map_or(0, |code| code.len() as u64).saturating_mul(4);
+        self.crypto_throw_error_with(name, message.into(), label, code_bytes, |core, id, _| {
+            code.map_or(Ok(()), |code| {
+                core.set_object_property(id, "code".to_string(), Value::str(code))
+            })
+        })
     }
 
     pub(super) fn crypto_throw_node_error_with_temporary_budget(
@@ -3623,6 +3612,9 @@ impl InterpreterCore {
                 .saturating_mul(4)
                 .saturating_add(already_owned_temporary_bytes),
             |core, error_id, _| {
+                if node_errors::is_shown_crypto_code(code) {
+                    return core.show_error_code(error_id, code);
+                }
                 core.set_object_property(error_id, "code".to_string(), Value::str(code))
             },
         )
@@ -3685,8 +3677,7 @@ impl InterpreterCore {
         let thrown = match thrown {
             Ok(value) => value,
             Err(error) => {
-                self.rollback_heap_to_len(previous_heap_len);
-                self.estimated_memory_bytes = previous_estimated_bytes;
+                self.rollback_heap_and_new_prototypes(previous_heap_len, previous_estimated_bytes);
                 return error;
             }
         };
@@ -3701,8 +3692,7 @@ impl InterpreterCore {
         if let Err(error) = self.check_temporary_memory_budget(
             Self::estimate_label_bytes(dominant_label).saturating_mul(2),
         ) {
-            self.rollback_heap_to_len(previous_heap_len);
-            self.estimated_memory_bytes = previous_estimated_bytes;
+            self.rollback_heap_and_new_prototypes(previous_heap_len, previous_estimated_bytes);
             return error;
         }
         let next_pending_label = dominant_label.clone();
@@ -3711,8 +3701,7 @@ impl InterpreterCore {
         if let Err(error) =
             self.apply_memory_component_delta(previous_label_bytes, next_label_bytes)
         {
-            self.rollback_heap_to_len(previous_heap_len);
-            self.estimated_memory_bytes = previous_estimated_bytes;
+            self.rollback_heap_and_new_prototypes(previous_heap_len, previous_estimated_bytes);
             return error;
         }
         self.pending_exception = Some(thrown.clone());
@@ -3983,19 +3972,23 @@ impl InterpreterCore {
         (combined, remainder)
     }
 
+    /// What a function that needs the digest at once says about its name.
+    fn crypto_unknown_digest(&mut self, name: &str, label: &Label) -> InterpreterError {
+        self.crypto_throw_node_error(
+            "TypeError",
+            "ERR_CRYPTO_INVALID_DIGEST",
+            format!("Invalid digest: {}", Self::crypto_diagnostic_fragment(name)),
+            label,
+        )
+    }
+
     pub(super) fn crypto_create_hash(&mut self, args: RegRange) -> Result<Value, InterpreterError> {
         let invocation_label = self.crypto_invocation_label(args)?;
-        let algorithm_name = self.crypto_required_string_arg(args, 0, "crypto hash algorithm")?;
+        let algorithm_name =
+            self.crypto_string_argument(args, 0, "algorithm", &invocation_label)?;
         let Some(algorithm) = CryptoHashAlgorithm::parse(&algorithm_name) else {
-            return Err(self.crypto_throw_node_error(
-                "Error",
-                "ERR_OSSL_EVP_UNSUPPORTED",
-                format!(
-                    "Digest method not supported: {}",
-                    Self::crypto_diagnostic_fragment(&algorithm_name)
-                ),
-                &invocation_label,
-            ));
+            let message = "Digest method not supported";
+            return Err(self.crypto_throw_native_error("Error", None, message, &invocation_label));
         };
         self.crypto_alloc_object(CryptoObjectState::HashActive {
             algorithm,
@@ -4007,21 +4000,13 @@ impl InterpreterCore {
     pub(super) fn crypto_create_hmac(&mut self, args: RegRange) -> Result<Value, InterpreterError> {
         let invocation_label = self.crypto_invocation_label(args)?;
         self.enforce_crypto_hmac_ingress_clearance("builtin:CryptoCreateHmac", &invocation_label)?;
-        let algorithm_name = self.crypto_required_string_arg(args, 0, "crypto HMAC algorithm")?;
-        let Some(algorithm) = CryptoHashAlgorithm::parse(&algorithm_name) else {
-            return Err(self.crypto_throw_node_error(
-                "Error",
-                "ERR_OSSL_EVP_UNSUPPORTED",
-                format!(
-                    "Digest method not supported: {}",
-                    Self::crypto_diagnostic_fragment(&algorithm_name)
-                ),
-                &invocation_label,
-            ));
-        };
+        let algorithm_name = self.crypto_string_argument(args, 0, "hmac", &invocation_label)?;
         let key_value = self.builtin_arg(args, 1)?.unwrap_or(Value::Undefined);
         let key =
             self.crypto_symmetric_key_argument(&key_value, &Value::Undefined, &invocation_label)?;
+        let Some(algorithm) = CryptoHashAlgorithm::parse(&algorithm_name) else {
+            return Err(self.crypto_unknown_digest(&algorithm_name, &invocation_label));
+        };
         self.charge_crypto_work(Self::crypto_byte_work(key.len()))?;
         self.crypto_alloc_object(CryptoObjectState::HmacActive {
             algorithm,
@@ -4036,7 +4021,8 @@ impl InterpreterCore {
     /// bd-53l89 (contract §§1,3,5,6,7,8,9): Node `crypto.createSign(algorithm)`.
     pub(super) fn crypto_create_sign(&mut self, args: RegRange) -> Result<Value, InterpreterError> {
         let invocation_label = self.crypto_invocation_label(args)?;
-        let algorithm_name = self.crypto_required_string_arg(args, 0, "crypto sign algorithm")?;
+        let algorithm_name =
+            self.crypto_string_argument(args, 0, "algorithm", &invocation_label)?;
         let Some(algorithm) = CryptoHashAlgorithm::parse(&algorithm_name) else {
             return Err(self.crypto_throw_node_error(
                 "TypeError",
@@ -4058,7 +4044,8 @@ impl InterpreterCore {
         args: RegRange,
     ) -> Result<Value, InterpreterError> {
         let invocation_label = self.crypto_invocation_label(args)?;
-        let algorithm_name = self.crypto_required_string_arg(args, 0, "crypto verify algorithm")?;
+        let algorithm_name =
+            self.crypto_string_argument(args, 0, "algorithm", &invocation_label)?;
         let Some(algorithm) = CryptoHashAlgorithm::parse(&algorithm_name) else {
             return Err(self.crypto_throw_node_error(
                 "TypeError",
@@ -4121,26 +4108,44 @@ impl InterpreterCore {
                 &invocation_label,
             )?;
         }
-        let value = self.crypto_required_arg(args, 0, "crypto update input")?;
-        let mut encoding = self.builtin_arg(args, 1)?;
-        // Node's Sign/Verify update treats an unrecognized string encoding as
-        // UTF-8. Binary views ignore the encoding argument entirely.
-        if matches!(
-            self.crypto_objects.get(&object_id),
-            Some(
-                CryptoObjectState::SignatureActive { .. }
-                    | CryptoObjectState::SignatureFinalized { .. }
-            )
-        ) && !matches!(&encoding, Some(Value::Str(name)) if Self::crypto_canonical_buffer_encoding(name).is_some())
-        {
-            encoding = None;
+        let value = self.key_arg(args, 0)?;
+        let accepted =
+            matches!(value, Value::Str(_)) || self.crypto_binary_view_range(&value, false).is_ok();
+        // A hash that has its digest says so first.
+        let state = self
+            .crypto_objects
+            .get(&object_id)
+            .filter(|_| !accepted)
+            .filter(|state| {
+                !matches!(
+                    state,
+                    CryptoObjectState::HashFinalized { .. }
+                        | CryptoObjectState::HmacFinalized { .. }
+                )
+            });
+        if let Some(state) = state {
+            let label = invocation_label.join(state.lifecycle_label());
+            return Err(self.key_type_error(
+                &label,
+                "\"data\" argument",
+                "of type string or an instance of Buffer, TypedArray, or DataView",
+                &value,
+            ));
         }
+        // Node reads a text whose encoding it does not know as UTF-8.
+        let encoding = self.builtin_arg(args, 1)?.filter(|name| {
+            matches!(name, Value::Str(name) if Self::crypto_canonical_buffer_encoding(name).is_some())
+        });
         let retained_state_bytes = self
             .crypto_objects
             .get(&object_id)
             .map(Self::estimate_crypto_object_state_bytes)
             .expect("authenticated crypto receiver has state");
-        let input_bound = self.crypto_update_input_allocation_bound(&value, encoding.as_ref())?;
+        let input_bound = if accepted {
+            self.crypto_update_input_allocation_bound(&value, encoding.as_ref())?
+        } else {
+            0
+        };
         self.check_temporary_memory_budget(
             retained_state_bytes
                 .saturating_add(input_bound)
@@ -4576,55 +4581,36 @@ impl InterpreterCore {
         asynchronous: bool,
     ) -> Result<Value, InterpreterError> {
         let invocation_label = self.crypto_invocation_label(args)?;
-        let password_value = self.crypto_required_arg(args, 0, "PBKDF2 password")?;
-        let salt_value = self.crypto_required_arg(args, 1, "PBKDF2 salt")?;
-        let iterations_value = self.crypto_required_arg(args, 2, "PBKDF2 iterations")?;
-        let key_len_value = self.crypto_required_arg(args, 3, "PBKDF2 key length")?;
-        let digest_name = self.crypto_required_string_arg(args, 4, "PBKDF2 digest")?;
-        let Some(algorithm) = CryptoHashAlgorithm::parse(&digest_name) else {
-            return Err(self.crypto_throw_node_error(
-                "Error",
-                "ERR_CRYPTO_INVALID_DIGEST",
-                format!(
-                    "Invalid digest: {}",
-                    Self::crypto_diagnostic_fragment(&digest_name)
-                ),
-                &invocation_label,
-            ));
-        };
-        let iterations = self.crypto_integer_arg(&iterations_value, "iterations", false)?;
-        if iterations > i32::MAX as usize {
-            return Err(self.crypto_throw_node_error(
-                "RangeError",
-                "ERR_OUT_OF_RANGE",
-                "PBKDF2 iterations must be less than or equal to 2147483647".to_string(),
-                &invocation_label,
-            ));
+        const LARGEST: i64 = i32::MAX as i64;
+        let label = &invocation_label;
+        let mut digest = self.key_arg(args, 4)?;
+        let mut callback = self.key_arg(args, 5)?;
+        if asynchronous && digest.is_callable() {
+            callback = std::mem::replace(&mut digest, Value::Undefined);
         }
-        let iterations = u32::try_from(iterations).map_err(|_| InterpreterError::RangeError {
-            message: "PBKDF2 iterations exceed u32 range".to_string(),
-        })?;
-        let key_len = self.crypto_integer_arg(&key_len_value, "key length", true)?;
+        let Value::Str(digest_name) = &digest else {
+            let subject = "\"digest\" argument";
+            return Err(self.key_type_error(label, subject, "of type string", &digest));
+        };
+        let password_value = self.crypto_input_argument(args, 0, "password", label)?;
+        let salt_value = self.crypto_input_argument(args, 1, "salt", label)?;
+        let iterations = self.key_arg(args, 2)?;
+        let iterations =
+            self.crypto_integer_argument("iterations", &iterations, 1..=LARGEST, label)? as u32;
+        let key_len = self.key_arg(args, 3)?;
+        let key_len =
+            self.crypto_integer_argument("keylen", &key_len, 0..=LARGEST, label)? as usize;
+        let callback = asynchronous
+            .then(|| self.crypto_callback(&callback, label))
+            .transpose()?;
+        let Some(algorithm) = CryptoHashAlgorithm::parse(digest_name) else {
+            return Err(self.crypto_unknown_digest(digest_name, label));
+        };
         if key_len > CRYPTO_MAX_INPUT_BYTES {
             return Err(InterpreterError::RangeError {
                 message: "PBKDF2 output exceeds engine Buffer cap".to_string(),
             });
         }
-        let callback = if asynchronous {
-            Some(
-                match self.crypto_required_arg(args, 5, "PBKDF2 callback")? {
-                    Value::Closure(callback) => callback,
-                    other => {
-                        return Err(InterpreterError::TypeError {
-                            expected: "PBKDF2 callback function".to_string(),
-                            got: other.type_name().to_string(),
-                        });
-                    }
-                },
-            )
-        } else {
-            None
-        };
         let password_bound = self.crypto_input_allocation_bound(&password_value, None)?;
         let salt_bound = self.crypto_input_allocation_bound(&salt_value, None)?;
         self.check_temporary_memory_budget(
@@ -4685,8 +4671,7 @@ impl InterpreterCore {
         if let Err(error) =
             self.schedule_io_callback_with_label(callback, vec![Value::Null, key], invocation_label)
         {
-            self.rollback_heap_to_len(previous_heap_len);
-            self.estimated_memory_bytes = previous_estimated_bytes;
+            self.rollback_heap_and_new_prototypes(previous_heap_len, previous_estimated_bytes);
             return Err(error);
         }
         Ok(Value::Undefined)
@@ -4695,115 +4680,132 @@ impl InterpreterCore {
     /// `scryptSync`, and `scrypt` with a callback after the optional options.
     pub(super) fn crypto_scrypt(
         &mut self,
+        module: Option<&Ir3Module>,
         args: RegRange,
         asynchronous: bool,
     ) -> Result<Value, InterpreterError> {
-        let mut invocation_label = self.crypto_invocation_label(args)?;
-        let password_value = self.crypto_required_arg(args, 0, "scrypt password")?;
-        let salt_value = self.crypto_required_arg(args, 1, "scrypt salt")?;
-        let key_len_value = self.crypto_required_arg(args, 2, "scrypt key length")?;
-        let key_len = self.crypto_integer_arg(&key_len_value, "key length", true)?;
+        self.observe_arguments(None, args, |core| {
+            core.derive_scrypt(module, args, asynchronous)
+        })
+    }
+
+    /// The option of `scrypt` that has two `names`. Zero stands for the
+    /// default, as no option does.
+    fn scrypt_option(
+        &mut self,
+        module: Option<&Ir3Module>,
+        options: Option<ObjectId>,
+        names: &[&str],
+        default: i64,
+        maximum: i64,
+        label: &Label,
+    ) -> Result<i64, InterpreterError> {
+        let mut chosen = None;
+        for name in names {
+            let value = self.crypto_key_generation_option(module, options, name)?;
+            if matches!(value, Value::Undefined) {
+                continue;
+            }
+            if chosen.is_some() {
+                if self.config.node_builtins.major() < 24 {
+                    return Err(self.key_error(
+                        label,
+                        "Error",
+                        "ERR_CRYPTO_SCRYPT_INVALID_PARAMETER",
+                        "Invalid scrypt parameter",
+                    ));
+                }
+                return Err(self.key_error(
+                    label,
+                    "TypeError",
+                    "ERR_INCOMPATIBLE_OPTION_PAIR",
+                    format!(
+                        "Option \"{}\" cannot be used in combination with option \"{name}\"",
+                        names[0]
+                    ),
+                ));
+            }
+            chosen = Some(self.crypto_integer_argument(name, &value, 0..=maximum, label)?);
+        }
+        Ok(chosen.filter(|chosen| *chosen != 0).unwrap_or(default))
+    }
+
+    fn derive_scrypt(
+        &mut self,
+        module: Option<&Ir3Module>,
+        args: RegRange,
+        asynchronous: bool,
+    ) -> Result<Value, InterpreterError> {
+        const LARGEST: i64 = u32::MAX as i64;
+        let label = &self.crypto_invocation_label(args)?;
+        let password_value = self.crypto_input_argument(args, 0, "password", label)?;
+        let salt_value = self.crypto_input_argument(args, 1, "salt", label)?;
+        let key_len = self.key_arg(args, 2)?;
+        let key_len =
+            self.crypto_integer_argument("keylen", &key_len, 0..=i64::from(i32::MAX), label)?
+                as usize;
+        let mut options = self.key_arg(args, 3)?;
+        let mut callback = self.key_arg(args, 4)?;
+        if asynchronous && matches!(callback, Value::Undefined) {
+            callback = std::mem::replace(&mut options, Value::Undefined);
+        }
+        let options = match options {
+            Value::Object(options) => Some(options),
+            _ => None,
+        };
+        let n = self.scrypt_option(module, options, &["N", "cost"], 16_384, LARGEST, label)?;
+        let r = self.scrypt_option(module, options, &["r", "blockSize"], 8, LARGEST, label)?;
+        let p = self.scrypt_option(
+            module,
+            options,
+            &["p", "parallelization"],
+            1,
+            LARGEST,
+            label,
+        )?;
+        let maxmem = self.scrypt_option(
+            module,
+            options,
+            &["maxmem"],
+            32 * 1024 * 1024,
+            CRYPTO_MAX_SAFE_INTEGER,
+            label,
+        )?;
+        // From here on the answer says something about the options.
+        let invocation_label = label.join(&self.json_parse_context_label()?);
+        let callback = asynchronous
+            .then(|| self.crypto_callback(&callback, &invocation_label))
+            .transpose()?;
+        if n < 2 || !(n as u64).is_power_of_two() {
+            return Err(self.invalid_scrypt_options("", &invocation_label));
+        }
+        let log_n = (n as u64).trailing_zeros();
+        // OpenSSL's `EVP_PBE_scrypt`, which has the last word in Node.
+        let blocks = 128 * u128::from(r as u64) * u128::from(p as u64);
+        let mixing = 128 * u128::from(r as u64) * u128::from(n as u64 + 2);
+        let params = u8::try_from(log_n)
+            .ok()
+            .filter(|_| {
+                i64::from(log_n) < 16 * r
+                    && blocks <= i32::MAX as u128
+                    && blocks + mixing <= maxmem as u128
+            })
+            // Its length is that of a password hash in text form, not the
+            // length of the key.
+            .and_then(|log_n| scrypt::Params::new(log_n, r as u32, p as u32, 32).ok());
+        let Some(params) = params else {
+            return Err(self.invalid_scrypt_options(
+                ": error:030000AC:digital envelope routines::memory limit exceeded",
+                &invocation_label,
+            ));
+        };
         if key_len > CRYPTO_MAX_INPUT_BYTES {
             return Err(InterpreterError::RangeError {
                 message: "scrypt output exceeds engine Buffer cap".to_string(),
             });
         }
-        let mut options = self.builtin_arg(args, 3)?;
-        let callback = asynchronous.then(|| match self.builtin_arg(args, 4) {
-            Ok(None | Some(Value::Undefined)) => Ok(options.take().unwrap_or(Value::Undefined)),
-            callback => callback.map(|callback| callback.unwrap_or(Value::Undefined)),
-        });
-        let callback = callback.transpose()?;
-        // The options decide which key it is.
-        if let Some(Value::Object(options)) = &options {
-            for name in [
-                "N",
-                "cost",
-                "r",
-                "blockSize",
-                "p",
-                "parallelization",
-                "maxmem",
-            ] {
-                let name = RuntimePropertyKey::String(JsString::from(name));
-                invocation_label =
-                    invocation_label.join(&self.runtime_property_label(*options, &name));
-            }
-        }
-        let option_integer = |this: &Self, names: &[&str], default: usize, allow_zero: bool| {
-            let Some(Value::Object(options_id)) = options.as_ref() else {
-                return Ok(default);
-            };
-            let object = this
-                .heap
-                .get(options_id.0 as usize)
-                .ok_or(InterpreterError::ObjectNotFound { id: options_id.0 })?;
-            let mut selected = None;
-            for name in names {
-                if let Some(value) = object.properties.get(name) {
-                    if selected.is_some() {
-                        return Err(InterpreterError::TypeError {
-                            expected: format!(
-                                "at most one scrypt option from {}",
-                                names.join(", ")
-                            ),
-                            got: "incompatible option pair".to_string(),
-                        });
-                    }
-                    selected = Some((*name, value));
-                }
-            }
-            let Some((name, value)) = selected else {
-                return Ok(default);
-            };
-            this.crypto_integer_arg(value, name, allow_zero)
-        };
-        let n = option_integer(self, &["N", "cost"], 16_384, false)?;
-        let r = option_integer(self, &["r", "blockSize"], 8, false)?;
-        let p = option_integer(self, &["p", "parallelization"], 1, false)?;
-        let configured_maxmem = option_integer(self, &["maxmem"], 32 * 1024 * 1024, true)?;
-        let maxmem = if configured_maxmem == 0 {
-            32 * 1024 * 1024
-        } else {
-            configured_maxmem
-        };
-        if !n.is_power_of_two() || n < 2 {
-            return Err(InterpreterError::RangeError {
-                message: "scrypt N must be a power of two greater than one".to_string(),
-            });
-        }
-        let r_u32 = u32::try_from(r).map_err(|_| InterpreterError::RangeError {
-            message: "scrypt r exceeds u32 range".to_string(),
-        })?;
-        let p_u32 = u32::try_from(p).map_err(|_| InterpreterError::RangeError {
-            message: "scrypt p exceeds u32 range".to_string(),
-        })?;
-        let log_n = u8::try_from(n.trailing_zeros()).map_err(|_| InterpreterError::RangeError {
-            message: "scrypt N logarithm exceeds u8 range".to_string(),
-        })?;
-        // Params::new's length is password-hash metadata constrained to
-        // 10..=64, not the raw scrypt output length. Raw Node outputs may be
-        // any length allowed by our Buffer cap, including zero.
-        let params = scrypt::Params::new(log_n, r_u32, p_u32, 32).map_err(|_| {
-            InterpreterError::RangeError {
-                message: "invalid scrypt parameters".to_string(),
-            }
-        })?;
-        let callback = callback
-            .map(|callback| self.crypto_callback(&callback, &invocation_label))
-            .transpose()?;
-        let r_bytes = 128u64.saturating_mul(u64::try_from(r).unwrap_or(u64::MAX));
-        let b_workspace = r_bytes.saturating_mul(u64::try_from(p).unwrap_or(u64::MAX));
-        let v_workspace = r_bytes.saturating_mul(u64::try_from(n).unwrap_or(u64::MAX));
-        let t_workspace = r_bytes;
-        let workspace = b_workspace
-            .saturating_add(v_workspace)
-            .saturating_add(t_workspace);
-        if workspace > u64::try_from(maxmem).unwrap_or(u64::MAX) {
-            return Err(InterpreterError::RangeError {
-                message: "scrypt parameters exceed maxmem".to_string(),
-            });
-        }
+        let b_workspace = u64::try_from(blocks).unwrap_or(u64::MAX);
+        let workspace = u64::try_from(blocks + mixing).unwrap_or(u64::MAX);
         let password_bound = self.crypto_input_allocation_bound(&password_value, None)?;
         let salt_bound = self.crypto_input_allocation_bound(&salt_value, None)?;
         let temporary_bytes = workspace
@@ -4814,10 +4816,7 @@ impl InterpreterCore {
         self.check_temporary_memory_budget(temporary_bytes)?;
         let password = Zeroizing::new(self.crypto_input_bytes(&password_value, None)?);
         let salt = Zeroizing::new(self.crypto_input_bytes(&salt_value, None)?);
-        let mixing_rounds = u64::try_from(n)
-            .unwrap_or(u64::MAX)
-            .saturating_mul(u64::try_from(r).unwrap_or(u64::MAX))
-            .saturating_mul(u64::try_from(p).unwrap_or(u64::MAX));
+        let mixing_rounds = (n as u64).saturating_mul(r as u64).saturating_mul(p as u64);
         // RustCrypto performs PBKDF2(password, salt, 1, B), ROMix over each
         // p-sized B chunk, then PBKDF2(password, B, 1, output). The final
         // phase hashes the entire B workspace once per output block, so
@@ -4852,38 +4851,44 @@ impl InterpreterCore {
         self.crypto_deliver_derived_key(output, callback, invocation_label)
     }
 
+    /// `why` is what OpenSSL adds.
+    fn invalid_scrypt_options(&mut self, why: &str, label: &Label) -> InterpreterError {
+        self.key_error(
+            label,
+            "RangeError",
+            "ERR_CRYPTO_INVALID_SCRYPT_PARAMS",
+            format!("Invalid scrypt params{why}"),
+        )
+    }
+
+    fn crypto_compared_bytes(
+        &mut self,
+        args: RegRange,
+        index: u32,
+        name: &str,
+        label: &Label,
+    ) -> Result<(ObjectId, usize, usize), InterpreterError> {
+        let value = self.key_arg(args, index)?;
+        if let Ok(range) = self.crypto_binary_view_range(&value, true) {
+            return Ok(range);
+        }
+        let message = format!(
+            "The \"{name}\" argument must be an instance of ArrayBuffer, Buffer, TypedArray, or \
+             DataView."
+        );
+        let code = Some("ERR_INVALID_ARG_TYPE");
+        Err(self.crypto_throw_native_error("TypeError", code, message, label))
+    }
+
     pub(super) fn crypto_timing_safe_equal(
         &mut self,
         args: RegRange,
     ) -> Result<Value, InterpreterError> {
         let invocation_label = self.crypto_invocation_label(args)?;
-        let left_value = self.crypto_required_arg(args, 0, "timingSafeEqual left input")?;
-        let right_value = self.crypto_required_arg(args, 1, "timingSafeEqual right input")?;
         let (left_buffer, left_offset, left_len) =
-            match self.crypto_binary_view_range(&left_value, true) {
-                Ok(view) => view,
-                Err(_) => {
-                    return Err(self.crypto_throw_node_error(
-                        "TypeError",
-                        "ERR_INVALID_ARG_TYPE",
-                        "The first argument must be an ArrayBuffer or ArrayBuffer view".to_string(),
-                        &invocation_label,
-                    ));
-                }
-            };
-        let (right_buffer, right_offset, right_len) = match self
-            .crypto_binary_view_range(&right_value, true)
-        {
-            Ok(view) => view,
-            Err(_) => {
-                return Err(self.crypto_throw_node_error(
-                    "TypeError",
-                    "ERR_INVALID_ARG_TYPE",
-                    "The second argument must be an ArrayBuffer or ArrayBuffer view".to_string(),
-                    &invocation_label,
-                ));
-            }
-        };
+            self.crypto_compared_bytes(args, 0, "buf1", &invocation_label)?;
+        let (right_buffer, right_offset, right_len) =
+            self.crypto_compared_bytes(args, 1, "buf2", &invocation_label)?;
         self.check_temporary_memory_budget(
             u64::try_from(left_len)
                 .unwrap_or(u64::MAX)
@@ -5081,11 +5086,13 @@ impl InterpreterCore {
             self.ensure_builtin_prototype("Error")?;
             let previous_heap_len = self.heap.len();
             let previous_estimated_bytes = self.estimated_memory_bytes;
-            let error = match self.construct_buffer_node_error("Error", CODE, MESSAGE.to_string()) {
+            let error = match self.construct_node_error("Error", CODE, MESSAGE.to_string()) {
                 Ok(error) => error,
                 Err(error) => {
-                    self.rollback_heap_to_len(previous_heap_len);
-                    self.estimated_memory_bytes = previous_estimated_bytes;
+                    self.rollback_heap_and_new_prototypes(
+                        previous_heap_len,
+                        previous_estimated_bytes,
+                    );
                     return Err(error);
                 }
             };
@@ -5094,8 +5101,7 @@ impl InterpreterCore {
                 vec![error, Value::Undefined],
                 invocation_label,
             ) {
-                self.rollback_heap_to_len(previous_heap_len);
-                self.estimated_memory_bytes = previous_estimated_bytes;
+                self.rollback_heap_and_new_prototypes(previous_heap_len, previous_estimated_bytes);
                 return Err(error);
             }
             Ok(Value::Undefined)
@@ -5126,25 +5132,7 @@ impl InterpreterCore {
         if (0.0..=maximum as f64).contains(&bytes) {
             return Ok(bytes);
         }
-        Err(self.crypto_random_out_of_range(label, name, &format!(">= 0 && <= {maximum}"), bytes))
-    }
-
-    fn crypto_random_out_of_range(
-        &mut self,
-        label: &Label,
-        name: &str,
-        wanted: &str,
-        received: f64,
-    ) -> InterpreterError {
-        let received = node_out_of_range_received(received);
-        self.key_error(
-            label,
-            "RangeError",
-            "ERR_OUT_OF_RANGE",
-            format!(
-                "The value of \"{name}\" is out of range. It must be {wanted}. Received {received}"
-            ),
-        )
+        Err(self.crypto_out_of_range(name, &format!(">= 0 && <= {maximum}"), bytes, label))
     }
 
     /// Refuse more bytes than one read of the random source gives.
@@ -5283,26 +5271,38 @@ impl InterpreterCore {
         Ok(Value::str(uuid))
     }
 
-    pub(super) fn crypto_random_int_arg(
-        value: &Value,
-        name: &str,
-    ) -> Result<i64, InterpreterError> {
-        match value {
-            Value::Int(value) if value.unsigned_abs() <= CRYPTO_MAX_SAFE_INTEGER as u64 => {
-                Ok(*value)
-            }
-            Value::Float(value)
-                if value.inner().is_finite()
-                    && value.inner().fract() == 0.0
-                    && value.inner().abs() <= CRYPTO_MAX_SAFE_INTEGER as f64 =>
-            {
-                Ok(value.inner() as i64)
-            }
-            other => Err(InterpreterError::TypeError {
-                expected: format!("safe integer randomInt {name}"),
-                got: other.type_name().to_string(),
-            }),
+    /// The arguments of `randomInt([min, ]max[, callback])`.
+    fn crypto_random_int_arguments(
+        &mut self,
+        args: RegRange,
+        label: &Label,
+    ) -> Result<(i64, i64, Option<u32>), InterpreterError> {
+        const WIDEST: i64 = (1 << 48) - 1;
+        let first = self.key_arg(args, 0)?;
+        let second = self.key_arg(args, 1)?;
+        let only_max = matches!(second, Value::Undefined) || second.is_callable();
+        let (min, max, callback) = if only_max {
+            (Value::Int(0), first, second)
+        } else {
+            (first, second, self.key_arg(args, 2)?)
+        };
+        let callback = match callback {
+            Value::Undefined => None,
+            callback => Some(self.crypto_callback(&callback, label)?),
+        };
+        let min = self.crypto_safe_integer("min", &min, label)?;
+        let max = self.crypto_safe_integer("max", &max, label)?;
+        if max <= min {
+            let wanted = format!("greater than the value of \"min\" ({min})");
+            return Err(self.crypto_out_of_range("max", &wanted, max as f64, label));
         }
+        let width = max - min;
+        if width > WIDEST {
+            let name = if only_max { "max" } else { "max - min" };
+            let wanted = format!("<= {WIDEST}");
+            return Err(self.crypto_out_of_range(name, &wanted, width as f64, label));
+        }
+        Ok((min, max, callback))
     }
 
     pub(super) fn crypto_random_int(&mut self, args: RegRange) -> Result<Value, InterpreterError> {
@@ -5311,65 +5311,8 @@ impl InterpreterCore {
 
         self.require_random_read_capability()?;
         let invocation_label = self.crypto_invocation_label(args)?;
-        let first = self.crypto_required_arg(args, 0, "randomInt bound")?;
-        let second = self.builtin_arg(args, 1)?;
-        let third = self.builtin_arg(args, 2)?;
-        if args.count > 3 {
-            return Err(InterpreterError::TypeError {
-                expected: "randomInt(max[, callback]) or randomInt(min, max[, callback])"
-                    .to_string(),
-                got: format!("{} argument(s)", args.count),
-            });
-        }
-        let (min, max, callback) = match (second, third) {
-            (None, None) | (Some(Value::Undefined), None) => {
-                (0, Self::crypto_random_int_arg(&first, "max")?, None)
-            }
-            (Some(Value::Closure(callback)), None) => (
-                0,
-                Self::crypto_random_int_arg(&first, "max")?,
-                Some(callback),
-            ),
-            (Some(max), None) | (Some(max), Some(Value::Undefined)) => (
-                Self::crypto_random_int_arg(&first, "min")?,
-                Self::crypto_random_int_arg(&max, "max")?,
-                None,
-            ),
-            (Some(max), Some(Value::Closure(callback))) => (
-                Self::crypto_random_int_arg(&first, "min")?,
-                Self::crypto_random_int_arg(&max, "max")?,
-                Some(callback),
-            ),
-            (None, Some(_)) => {
-                return Err(InterpreterError::TypeError {
-                    expected: "randomInt(min, max[, callback])".to_string(),
-                    got: "missing max argument".to_string(),
-                });
-            }
-            (_, Some(other)) => {
-                return Err(InterpreterError::TypeError {
-                    expected: "randomInt callback function".to_string(),
-                    got: other.type_name().to_string(),
-                });
-            }
-        };
-        let Some(width_i64) = max.checked_sub(min) else {
-            return Err(self.crypto_throw_node_error(
-                "RangeError",
-                "ERR_OUT_OF_RANGE",
-                "The randomInt range overflows a safe integer".to_string(),
-                &invocation_label,
-            ));
-        };
-        if width_i64 <= 0 || width_i64 as u64 >= DOMAIN {
-            return Err(self.crypto_throw_node_error(
-                "RangeError",
-                "ERR_OUT_OF_RANGE",
-                "The value of max must be greater than min with a range at most 2^48".to_string(),
-                &invocation_label,
-            ));
-        }
-        let width = width_i64 as u64;
+        let (min, max, callback) = self.crypto_random_int_arguments(args, &invocation_label)?;
+        let width = (max - min) as u64;
         let acceptance_limit = DOMAIN - (DOMAIN % width);
         let mut chosen = None;
         for _ in 0..MAX_REJECTIONS {
@@ -5454,7 +5397,7 @@ impl InterpreterCore {
             let end = size + offset as f64;
             if end > view_len as f64 {
                 let wanted = format!("<= {view_len}");
-                return Err(self.crypto_random_out_of_range(&label, "size + offset", &wanted, end));
+                return Err(self.crypto_out_of_range("size + offset", &wanted, end, &label));
             }
             size as usize
         };
@@ -5506,17 +5449,16 @@ impl InterpreterCore {
         Ok(target)
     }
 
+    /// A call of `randomInt` with literal bounds that leave no number.
     pub(super) fn crypto_invalid_random_int(
         &mut self,
         args: RegRange,
     ) -> Result<Value, InterpreterError> {
         let invocation_label = self.crypto_invocation_label(args)?;
-        Err(self.crypto_throw_node_error(
-            "RangeError",
-            "ERR_OUT_OF_RANGE",
-            "The value of max must be greater than min".to_string(),
-            &invocation_label,
-        ))
+        self.crypto_random_int_arguments(args, &invocation_label)?;
+        Err(InterpreterError::InternalError {
+            details: "randomInt has bounds that were taken for invalid".to_string(),
+        })
     }
 
     /// Generate authenticated keys with journaled entropy. Option getters run
@@ -5544,7 +5486,7 @@ impl InterpreterCore {
         module: Option<&Ir3Module>,
     ) -> Result<Value, InterpreterError> {
         let mut invocation_label = self.crypto_invocation_label(args)?;
-        let algorithm_name = self.crypto_required_string_arg(args, 0, "key pair algorithm")?;
+        let algorithm_name = self.crypto_string_argument(args, 0, "type", &invocation_label)?;
         let options = self.builtin_arg(args, 1)?.unwrap_or(Value::Undefined);
         let options_id = match &options {
             Value::Undefined => None,
@@ -5556,12 +5498,21 @@ impl InterpreterCore {
             {
                 Some(*object_id)
             }
-            _ => {
-                return Err(self.crypto_throw_node_error(
+            // Node 22 takes the options apart before it looks at them.
+            Value::Null if self.config.node_builtins.major() < 24 => {
+                return Err(self.crypto_throw_native_error(
                     "TypeError",
-                    "ERR_INVALID_ARG_TYPE",
-                    "The options argument must be an object".to_string(),
+                    None,
+                    "Cannot destructure property 'publicKeyEncoding' of 'options' as it is null.",
                     &invocation_label,
+                ));
+            }
+            _ => {
+                return Err(self.key_type_error(
+                    &invocation_label,
+                    "\"options\" argument",
+                    "of type object",
+                    &options,
                 ));
             }
         };
@@ -5806,21 +5757,47 @@ impl InterpreterCore {
         outcome
     }
 
+    /// What `sign` and `verify` check first: the algorithm, if there is one,
+    /// the callback at the index `callback`, and the data.
+    fn crypto_one_shot_arguments(
+        &mut self,
+        args: RegRange,
+        callback: u32,
+        label: &Label,
+    ) -> Result<(Option<Value>, Value), InterpreterError> {
+        let algorithm = self.builtin_arg(args, 0)?;
+        if !matches!(algorithm, None | Some(Value::Undefined | Value::Null)) {
+            self.crypto_string_argument(args, 0, "algorithm", label)?;
+        }
+        let callback = self.key_arg(args, callback)?;
+        if !matches!(callback, Value::Undefined) {
+            self.crypto_callback(&callback, label)?;
+            return Err(InterpreterError::TypeError {
+                expected: "crypto.sign or crypto.verify without a callback".to_string(),
+                got: "a callback".to_string(),
+            });
+        }
+        let data = self.crypto_input_argument(args, 1, "data", label)?;
+        Ok((algorithm, data))
+    }
+
     pub(super) fn crypto_sign_sync(
         &mut self,
         module: Option<&Ir3Module>,
         args: RegRange,
     ) -> Result<Value, InterpreterError> {
         let invocation_label = self.crypto_invocation_label(args)?;
-        if args.count != 3 {
-            return Err(InterpreterError::TypeError {
-                expected: "sign(algorithm, data, key)".to_string(),
-                got: format!("{} argument(s)", args.count),
-            });
+        let (algorithm_arg, data_value) =
+            self.crypto_one_shot_arguments(args, 3, &invocation_label)?;
+        let key_value = self.key_arg(args, 2)?;
+        if !key_value.is_truthy() {
+            return Err(self.crypto_throw_node_error(
+                "Error",
+                "ERR_CRYPTO_SIGN_KEY_REQUIRED",
+                "No key provided to sign".to_string(),
+                &invocation_label,
+            ));
         }
-        let algorithm_arg = self.builtin_arg(args, 0)?;
-        let data_value = self.crypto_required_arg(args, 1, "message")?;
-        let key_value = self.crypto_required_arg(args, 2, "key handle")?;
         let key = self.crypto_key_argument(
             module,
             &key_value,
@@ -5901,16 +5878,23 @@ impl InterpreterCore {
         args: RegRange,
     ) -> Result<Value, InterpreterError> {
         let invocation_label = self.crypto_invocation_label(args)?;
-        if args.count != 4 {
-            return Err(InterpreterError::TypeError {
-                expected: "verify(algorithm, data, key, signature)".to_string(),
-                got: format!("{} argument(s)", args.count),
-            });
-        }
-        let algorithm_arg = self.builtin_arg(args, 0)?;
-        let data_value = self.crypto_required_arg(args, 1, "message")?;
-        let key_value = self.crypto_required_arg(args, 2, "key handle")?;
-        let signature_value = self.crypto_required_arg(args, 3, "signature")?;
+        let (algorithm_arg, data_value) =
+            self.crypto_one_shot_arguments(args, 4, &invocation_label)?;
+        let key_value = self.key_arg(args, 2)?;
+        let signature_value = if self.config.node_builtins.major() < 24 {
+            let value = self.key_arg(args, 3)?;
+            if self.crypto_binary_view_range(&value, false).is_err() {
+                return Err(self.key_type_error(
+                    &invocation_label,
+                    "\"signature\" argument",
+                    "an instance of Buffer, TypedArray, or DataView",
+                    &value,
+                ));
+            }
+            value
+        } else {
+            self.crypto_input_argument(args, 3, "signature", &invocation_label)?
+        };
         let key = self.crypto_key_argument(
             module,
             &key_value,
@@ -7955,15 +7939,7 @@ impl InterpreterCore {
         &mut self,
         message: &str,
     ) -> Result<Value, InterpreterError> {
-        let prototype = self.ensure_builtin_prototype("TypeError")?;
-        let error_id = self.alloc_object_with_prototype(Some(prototype))?;
-        self.initialize_error_like_object(error_id, "TypeError", message.to_string())?;
-        self.set_object_property(
-            error_id,
-            "code".to_string(),
-            Value::str("ERR_INVALID_ARG_TYPE"),
-        )?;
-        Ok(Value::Object(error_id))
+        self.construct_node_error("TypeError", "ERR_INVALID_ARG_TYPE", message.to_string())
     }
 
     /// bd-tu0c3: read ALL hostcall args as strings for a variadic path builtin
@@ -8261,7 +8237,7 @@ impl InterpreterCore {
             let error_id = self.alloc_object_with_prototype(Some(prototype))?;
             self.initialize_error_like_object(error_id, "URIError", "URI malformed".to_string())?;
             if let Some(code) = code {
-                self.set_object_property(error_id, "code".to_string(), Value::str(code))?;
+                self.show_error_code(error_id, code)?;
             }
             Ok::<Value, InterpreterError>(Value::Object(error_id))
         })();
@@ -8366,79 +8342,6 @@ impl InterpreterCore {
             .and_then(|()| output.finish(self));
         output.release(self);
         self.finish_property_read_observation(saved, outcome)
-    }
-
-    /// bd-qmy52: build and ARM a JS-catchable `RangeError` carrying Node's
-    /// `ERR_OUT_OF_RANGE` code for an os-builtin range-validation failure
-    /// (`os.setPriority(0, 1000)`), returning the `UncaughtException` the
-    /// `builtin:` HostCall arm routes into the enclosing catch frame — the
-    /// RangeError sibling of [`Self::throw_path_arg_type_error`].
-    pub(super) fn throw_os_out_of_range_error(
-        &mut self,
-        arg_name: &str,
-        must_be: &str,
-        got: &Value,
-    ) -> InterpreterError {
-        let message = format!(
-            "The value of \"{arg_name}\" is out of range. It must be {must_be}. Received {}",
-            self.value_to_string(got)
-        );
-        let thrown = match self.construct_node_out_of_range_error(&message) {
-            Ok(value) => value,
-            Err(err) => return err,
-        };
-        self.pending_exception = Some(thrown.clone());
-        self.pending_exception_label = Label::Public;
-        InterpreterError::UncaughtException {
-            value: self.uncaught_exception_description(&thrown),
-        }
-    }
-
-    /// bd-qmy52: RangeError object with `code: "ERR_OUT_OF_RANGE"` (Node's
-    /// range-validation error shape).
-    pub(super) fn construct_node_out_of_range_error(
-        &mut self,
-        message: &str,
-    ) -> Result<Value, InterpreterError> {
-        let prototype = self.ensure_builtin_prototype("RangeError")?;
-        let error_id = self.alloc_object_with_prototype(Some(prototype))?;
-        self.initialize_error_like_object(error_id, "RangeError", message.to_string())?;
-        self.set_object_property(error_id, "code".to_string(), Value::str("ERR_OUT_OF_RANGE"))?;
-        Ok(Value::Object(error_id))
-    }
-
-    /// bd-qmy52: Node `validateInt32`-shaped check for the os builtins
-    /// (`getPriority`/`setPriority` pids and priorities): a non-number throws
-    /// the JS-catchable ERR_INVALID_ARG_TYPE TypeError (same shape as the path
-    /// builtins' [`Self::throw_path_arg_type_error`]); a non-integer or
-    /// out-of-`[lo, hi]` number throws the JS-catchable ERR_OUT_OF_RANGE
-    /// RangeError.
-    pub(super) fn os_validate_int32(
-        &mut self,
-        value: &Value,
-        arg_name: &str,
-        lo: i64,
-        hi: i64,
-    ) -> Result<i64, InterpreterError> {
-        let number = match value {
-            Value::Int(n) => *n as f64,
-            Value::Float(f) => f.inner(),
-            other => {
-                return Err(self.throw_path_arg_type_error(arg_name, "number", other));
-            }
-        };
-        if !number.is_finite() || number.fract() != 0.0 {
-            return Err(self.throw_os_out_of_range_error(arg_name, "an integer", value));
-        }
-        let integer = number as i64;
-        if integer < lo || integer > hi {
-            return Err(self.throw_os_out_of_range_error(
-                arg_name,
-                &format!(">= {lo} && <= {hi}"),
-                value,
-            ));
-        }
-        Ok(integer)
     }
 
     /// bd-qmy52: allocate one flat `{ NAME: number, … }` group of the
@@ -9279,6 +9182,7 @@ impl InterpreterCore {
                 self.get_v(module, &promises, &RuntimePropertyKey::from(name))
             }
             "builtin:UtilSystemError" => self.util_system_error(module, args),
+            "builtin:NodeError" => self.node_error_builtin(args),
             "builtin:UtilTypeTag" => {
                 let value = self.arg_or_undefined(args, 0)?;
                 Ok(Value::str(self.util_type_tag(&value)?))
@@ -9643,8 +9547,8 @@ impl InterpreterCore {
             "builtin:CryptoTimingSafeEqual" => self.crypto_timing_safe_equal(args),
             "builtin:CryptoPbkdf2Sync" => self.crypto_pbkdf2(args, false),
             "builtin:CryptoPbkdf2" => self.crypto_pbkdf2(args, true),
-            "builtin:CryptoScryptSync" => self.crypto_scrypt(args, false),
-            "builtin:CryptoScrypt" => self.crypto_scrypt(args, true),
+            "builtin:CryptoScryptSync" => self.crypto_scrypt(module, args, false),
+            "builtin:CryptoScrypt" => self.crypto_scrypt(module, args, true),
             "builtin:CryptoHkdfSync" => self.crypto_hkdf(args, false),
             "builtin:CryptoHkdf" => self.crypto_hkdf(args, true),
             "builtin:CryptoCreateSecretKey" => self.crypto_create_secret_key(args),
@@ -11560,7 +11464,7 @@ impl InterpreterCore {
                 if let Some(pid) = self.builtin_optional_arg(args, 0)?
                     && !matches!(pid, Value::Undefined)
                 {
-                    self.os_validate_int32(&pid, "pid", i64::from(i32::MIN), i64::from(i32::MAX))?;
+                    self.integer_argument("pid", &pid, i64::from(i32::MIN)..=i64::from(i32::MAX))?;
                 }
                 Ok(Value::Int(0))
             }
@@ -11583,8 +11487,8 @@ impl InterpreterCore {
                 } else {
                     (first, second)
                 };
-                self.os_validate_int32(&pid, "pid", i64::from(i32::MIN), i64::from(i32::MAX))?;
-                self.os_validate_int32(&priority, "priority", -20, 19)?;
+                self.integer_argument("pid", &pid, i64::from(i32::MIN)..=i64::from(i32::MAX))?;
+                self.integer_argument("priority", &priority, -20..=19)?;
                 Ok(Value::Undefined)
             }
             // `os.constants` and its groups.

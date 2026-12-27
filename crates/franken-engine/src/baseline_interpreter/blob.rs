@@ -96,12 +96,7 @@ impl InterpreterCore {
             parts if parts.is_object_like() => {
                 self.append_blob_parts(module, parts, &mut bytes, &mut observed_label)?;
             }
-            other => {
-                return Err(InterpreterError::TypeError {
-                    expected: "an iterable of blob parts for new Blob".to_string(),
-                    got: other.type_name().to_string(),
-                });
-            }
+            other => return Err(self.no_blob_parts(module, &other)),
         }
         // The unpublished bytes remain live while option getters and string
         // conversion run guest code, including a reentrant Blob constructor.
@@ -142,10 +137,7 @@ impl InterpreterCore {
                 };
                 self.blob_content_type(Some(module), value, &mut observed_label)
             }
-            other => Err(InterpreterError::TypeError {
-                expected: "an options object for new Blob".to_string(),
-                got: other.type_name().to_string(),
-            }),
+            other => Err(self.argument_type_error(Some(module), "options", "a dictionary", &other)),
         })();
         self.json_release_temporary(scratch);
         observed_label = observed_label.join(&self.json_parse_context_label()?);
@@ -275,6 +267,25 @@ impl InterpreterCore {
         )
     }
 
+    /// `parts` are no sequence. The error also tells what reading their
+    /// iterator observed.
+    fn no_blob_parts(&mut self, module: &Ir3Module, parts: &Value) -> InterpreterError {
+        let label = match self.json_parse_context_label() {
+            Ok(label) => label,
+            Err(error) => return error,
+        };
+        let error = if self.config.node_builtins.major() >= 24 {
+            self.throw_native_node_error(
+                "TypeError",
+                "ERR_INVALID_ARG_TYPE",
+                "Value cannot be converted to sequence.",
+            )
+        } else {
+            self.argument_type_error(Some(module), "sources", "a sequence", parts)
+        };
+        self.error_about(&label, error)
+    }
+
     /// Node snapshots each yielded binary part before requesting the next.
     /// Eagerly collecting Values both changed those snapshots and retained
     /// one Value per part (even for millions of empty strings). Reuse native
@@ -288,8 +299,16 @@ impl InterpreterCore {
         bytes: &mut Vec<u8>,
         observed_label: &mut Label,
     ) -> Result<(), InterpreterError> {
-        let iterator = self.init_for_of_iterator(Some(module), parts)?;
-        loop {
+        let web_texts = self.config.node_builtins.major() >= 24;
+        let iterator = match self.init_for_of_iterator(Some(module), parts.clone()) {
+            Err(error @ InterpreterError::TypeError { .. })
+                if web_texts || error == InterpreterError::not_iterable(&parts) =>
+            {
+                return Err(self.no_blob_parts(module, &parts));
+            }
+            iterator => iterator?,
+        };
+        for index in 0u64.. {
             self.json_charge_work()?;
             let scratch = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
             self.json_reserve_temporary(scratch)?;
@@ -313,7 +332,16 @@ impl InterpreterCore {
                     return Err(error);
                 }
             };
-            if let Err(error) = self.append_blob_part(Some(module), &value, bytes, observed_label) {
+            let appended = if web_texts && matches!(value, Value::Symbol(_)) {
+                Err(self.throw_native_node_error(
+                    "TypeError",
+                    "ERR_INVALID_ARG_TYPE",
+                    format!("Value[{index}] is a Symbol and cannot be converted to a string."),
+                ))
+            } else {
+                self.append_blob_part(Some(module), &value, bytes, observed_label)
+            };
+            if let Err(error) = appended {
                 if *observed_label != Label::Public {
                     self.join_into_pending_hostcall_result_label(Some(observed_label.clone()))?;
                     if self.pending_exception.is_some() {

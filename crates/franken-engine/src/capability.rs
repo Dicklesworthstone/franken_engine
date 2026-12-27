@@ -352,6 +352,8 @@ pub fn is_language_operation_tag(tag: &str) -> bool {
                 // Return the receiver only for an exact saved literal method.
                 // Its invocation still checks the original HostCall tag.
                 | "builtin:LiteralMethodReceiver"
+                // A module of the engine gives an error its code.
+                | "builtin:NodeError"
                 | "builtin:DestructureIteratorInit"
                 | "builtin:DestructureIteratorNext"
                 | "builtin:DestructureIteratorElide"

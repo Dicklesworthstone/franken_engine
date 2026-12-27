@@ -45,7 +45,7 @@ fn printed(program: &Path, release: &str, flags: &[&str]) -> Vec<String> {
         .args(["run", "--extension-id", "as-node", "--input"])
         .arg(program.with_extension("cjs"))
         .args(["--node-builtins", release])
-        .args(["--instruction-budget", "500000000"])
+        .args(["--instruction-budget", "500000000", "--allow-random"])
         .args(flags)
         .output()
         .expect("frankenctl starts");

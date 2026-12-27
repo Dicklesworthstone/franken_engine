@@ -39,8 +39,7 @@
   // ---- errors (Node's codes and messages) ----
   function makeError(Base, code, message) {
     const error = new Base(message);
-    Object.defineProperty(error, 'code', { value: code, enumerable: false, writable: true, configurable: true });
-    error.name = Base.name;
+    error.code = code;
     return error;
   }
   function describeReceived(value) {
@@ -389,7 +388,7 @@
         return outer;
       }
       const error = new AggregateError([outer, inner], outer.message);
-      error.code = outer.code;
+      error['code'] = outer.code;
       return error;
     }
     return inner || outer;

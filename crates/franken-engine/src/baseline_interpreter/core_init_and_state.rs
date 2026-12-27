@@ -12489,10 +12489,11 @@ impl InterpreterCore {
             }
             match self.inspect_with_depth(Some(module), &value, 2) {
                 Err(InterpreterError::UncaughtException { value: text }) => {
-                    // Node shows the value itself when it cannot be inspected.
+                    // Node converts the value to text when it cannot be inspected.
                     let (_, thrown_label) = self.take_thrown_value(text);
                     self.json_observe_label(thrown_label)?;
-                    Ok(Some(self.value_to_string(&value)))
+                    let text = self.conversion_to_string(Some(module), value.clone())?;
+                    Ok(Some(text.to_string()))
                 }
                 shown => shown.map(Some),
             }
@@ -12505,7 +12506,7 @@ impl InterpreterCore {
         let Some(shown) = shown else {
             return Ok((value, label));
         };
-        let error = self.construct_buffer_node_error(
+        let error = self.construct_node_error(
             "Error",
             "ERR_UNHANDLED_ERROR",
             format!("Unhandled error. ({shown})"),

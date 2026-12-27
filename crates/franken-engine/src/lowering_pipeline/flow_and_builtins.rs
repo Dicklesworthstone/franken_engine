@@ -12160,6 +12160,8 @@ pub(super) fn hostcall_exception_is_operand_derived(
         // guest getters/coercions; argument labels still join the result and
         // the Internal exception floor, while fatal budget refusals stay fatal.
         "builtin:EventsAddAbortListener" => inputs.len() == 2,
+        // An error that a module of the engine has just made, and its code.
+        "builtin:NodeError" => inputs.len() == 2,
         // Destructuring's null/undefined check inspects only the immediate
         // value tag without invoking guest getters, proxies, or coercions.
         "builtin:RequireObjectCoercible" => inputs.len() == 1,

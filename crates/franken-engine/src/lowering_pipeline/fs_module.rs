@@ -1134,7 +1134,9 @@ impl Walk for ModuleRenamer<'_> {
             }
             return Ok(());
         }
-        walk_expression(self, expression)
+        walk_expression(self, expression)?;
+        super::names_an_error_code(expression);
+        Ok(())
     }
 }
 
@@ -1236,6 +1238,7 @@ mod tests {
             "%FsQueueMicrotask".into(),
             "%FsRead".into(),
             "%FsWrite".into(),
+            "%NodeError".into(),
             "arguments".into(),
             "globalThis".into(),
             "require".into(),

@@ -6648,15 +6648,11 @@ fn crypto_key_objects_route_real_signing_and_verification_bd_53l89() {
                 .heap
                 .get(error_id.0 as usize)
                 .expect("Node TypeError object");
-            let error_proto = error_obj
-                .prototype
-                .and_then(|proto_id| core.heap.get(proto_id.0 as usize))
-                .expect("Node TypeError prototype");
-            assert_eq!(
-                error_proto.properties.get("name"),
-                Some(&Value::str("TypeError"))
-            );
             assert_eq!(error_obj.properties.get("code"), Some(&Value::str(code)));
+            assert_eq!(
+                core.thrown_builtin_error_name(&Value::Object(error_id)),
+                Some("TypeError")
+            );
             core.clear_pending_exception_slot();
             core.clear_pending_hostcall_result_label();
 
@@ -6864,8 +6860,14 @@ fn crypto_state_is_cleared_before_seed_object_ids_are_reused_bd_2z157() {
 fn crypto_kdf_validation_precedes_work_and_rejects_fractional_counts_bd_2z157() {
     let mut core = quickjs_test_core();
     assert!(matches!(
-        core.crypto_integer_arg(&Value::Float(Float64::new(1.5)), "iterations", false),
-        Err(InterpreterError::TypeError { .. })
+        core.crypto_integer_argument(
+            "iterations",
+            &Value::Float(Float64::new(1.5)),
+            1..=i64::from(i32::MAX),
+            &Label::Public,
+        ),
+        Err(InterpreterError::UncaughtException { value })
+            if value.contains("It must be an integer. Received 1.5")
     ));
 
     core.write_reg(0, Value::str("password"))
@@ -6883,13 +6885,18 @@ fn crypto_kdf_validation_precedes_work_and_rejects_fractional_counts_bd_2z157() 
     let instructions_before = core.instructions_executed;
     assert!(matches!(
         core.crypto_pbkdf2(RegRange { start: 0, count: 6 }, true),
-        Err(InterpreterError::TypeError { .. })
+        Err(InterpreterError::UncaughtException { value })
+            if value.contains("The \"callback\" argument must be of type function")
     ));
     assert_eq!(core.instructions_executed, instructions_before);
 }
 
 #[test]
 fn crypto_scrypt_raw_output_length_and_full_workspace_preflight_bd_2z157() {
+    /// What it takes to look for the seven names of the options. A refusal
+    /// takes nothing beyond that.
+    const OPTION_READS: u64 = 20;
+
     let mut core = quickjs_test_core();
     core.config.instruction_budget = u64::MAX;
     let options = core
@@ -6910,7 +6917,7 @@ fn crypto_scrypt_raw_output_length_and_full_workspace_preflight_bd_2z157() {
         core.write_reg(3, Value::Object(options))
             .expect("seed scrypt options");
         let value = core
-            .crypto_scrypt(RegRange { start: 0, count: 4 }, false)
+            .crypto_scrypt(None, RegRange { start: 0, count: 4 }, false)
             .expect("raw scrypt output length must not be constrained by Params metadata");
         assert_eq!(
             core.bytes_for_buffer_like(&value)
@@ -6935,10 +6942,14 @@ fn crypto_scrypt_raw_output_length_and_full_workspace_preflight_bd_2z157() {
         .expect("seed refused scrypt options");
     let instructions_before = core.instructions_executed;
     assert!(matches!(
-        core.crypto_scrypt(RegRange { start: 0, count: 4 }, false),
-        Err(InterpreterError::RangeError { message }) if message.contains("maxmem")
+        core.crypto_scrypt(None, RegRange { start: 0, count: 4 }, false),
+        Err(InterpreterError::UncaughtException { value })
+            if value.contains("memory limit exceeded")
     ));
-    assert_eq!(core.instructions_executed, instructions_before);
+    assert_eq!(
+        core.instructions_executed,
+        instructions_before + OPTION_READS
+    );
 
     let amplified = core
         .alloc_object_with_properties(&[
@@ -6954,10 +6965,13 @@ fn crypto_scrypt_raw_output_length_and_full_workspace_preflight_bd_2z157() {
         .expect("seed amplified scrypt options");
     let instructions_before = core.instructions_executed;
     assert!(matches!(
-        core.crypto_scrypt(RegRange { start: 0, count: 4 }, false),
+        core.crypto_scrypt(None, RegRange { start: 0, count: 4 }, false),
         Err(InterpreterError::BudgetExhausted { .. })
     ));
-    assert_eq!(core.instructions_executed, instructions_before);
+    assert_eq!(
+        core.instructions_executed,
+        instructions_before + OPTION_READS
+    );
 }
 
 #[test]

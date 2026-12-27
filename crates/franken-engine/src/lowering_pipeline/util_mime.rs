@@ -102,8 +102,11 @@ mod tests {
         let globals: BTreeSet<String> = GLOBALS.iter().map(|name| (*name).into()).collect();
         let mut names = globals.clone();
         names.insert("__franken_node_major".into());
-        let mut protected =
-            BTreeSet::<String>::from(["globalThis".into(), "%NodeBuiltinMajor".into()]);
+        let mut protected = BTreeSet::<String>::from([
+            "globalThis".into(),
+            "%NodeBuiltinMajor".into(),
+            "%NodeError".into(),
+        ]);
         for (placeholder, intrinsic) in MIME_PLACEHOLDERS {
             names.insert(placeholder.into());
             protected.insert(intrinsic.into());

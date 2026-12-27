@@ -1,0 +1,29 @@
+generateKeyPairSync options number => TypeError ERR_INVALID_ARG_TYPE | TypeError [ERR_INVALID_ARG_TYPE]: The "options" argument must be of type object. Received type number (5)
+generateKeyPairSync options null => TypeError ERR_INVALID_ARG_TYPE | TypeError [ERR_INVALID_ARG_TYPE]: The "options" argument must be of type object. Received null
+generateKeyPairSync options array => TypeError ERR_INVALID_ARG_TYPE | TypeError [ERR_INVALID_ARG_TYPE]: The "options" argument must be of type object. Received an instance of Array
+generateKeyPairSync options function => TypeError ERR_INVALID_ARG_TYPE | TypeError [ERR_INVALID_ARG_TYPE]: The "options" argument must be of type object. Received function f
+generateKeyPairSync options string => TypeError ERR_INVALID_ARG_TYPE | TypeError [ERR_INVALID_ARG_TYPE]: The "options" argument must be of type object. Received type string ('a')
+generateKeyPairSync options class => gives keys
+scrypt pair => TypeError ERR_INCOMPATIBLE_OPTION_PAIR | TypeError [ERR_INCOMPATIBLE_OPTION_PAIR]: Option "N" cannot be used in combination with option "cost"
+scrypt pair, bad first => TypeError ERR_INVALID_ARG_TYPE | TypeError [ERR_INVALID_ARG_TYPE]: The "N" argument must be of type number. Received type string ('x')
+scrypt pair, bad second => TypeError ERR_INCOMPATIBLE_OPTION_PAIR | TypeError [ERR_INCOMPATIBLE_OPTION_PAIR]: Option "N" cannot be used in combination with option "cost"
+scrypt pair, undefined => gives Buffer
+scrypt three pairs => TypeError ERR_INCOMPATIBLE_OPTION_PAIR | TypeError [ERR_INCOMPATIBLE_OPTION_PAIR]: Option "r" cannot be used in combination with option "blockSize"
+scrypt maxmem zero => gives Buffer
+scrypt N and maxmem => TypeError ERR_INVALID_ARG_TYPE | TypeError [ERR_INVALID_ARG_TYPE]: The "maxmem" argument must be of type number. Received type string ('x')
+scrypt r zero => gives 87c5081b
+scrypt with a getter => RangeError ERR_CRYPTO_INVALID_SCRYPT_PARAMS | RangeError: Invalid scrypt params
+scrypt inherited => RangeError ERR_CRYPTO_INVALID_SCRYPT_PARAMS | RangeError: Invalid scrypt params
+hkdf far => RangeError ERR_OUT_OF_RANGE | RangeError [ERR_OUT_OF_RANGE]: The value of "length" is out of range. It must be >= 0 && <= 9007199254740991. Received 1_152_921_504_606_847_000
+hkdf minus => RangeError ERR_OUT_OF_RANGE | RangeError [ERR_OUT_OF_RANGE]: The value of "length" is out of range. It must be >= 0 && <= 9007199254740991. Received -1_099_511_627_776
+hkdf info => RangeError ERR_OUT_OF_RANGE | RangeError [ERR_OUT_OF_RANGE]: The value of "info" is out of range. It must be must not contain more than 1024 bytes. Received 1025
+sign class => TypeError ERR_INVALID_ARG_TYPE | TypeError [ERR_INVALID_ARG_TYPE]: The "data" argument must be of type string or an instance of ArrayBuffer, Buffer, TypedArray, or DataView. Received an instance of Mine
+sign function => TypeError ERR_INVALID_ARG_TYPE | TypeError [ERR_INVALID_ARG_TYPE]: The "algorithm" argument must be of type string. Received function f
+sign with a callback => TypeError ERR_INVALID_ARG_TYPE | TypeError [ERR_INVALID_ARG_TYPE]: The "callback" argument must be of type function. Received type number (5)
+sign undefined callback => TypeError ERR_INVALID_ARG_TYPE | TypeError [ERR_INVALID_ARG_TYPE]: The "data" argument must be of type string or an instance of ArrayBuffer, Buffer, TypedArray, or DataView. Received type number (5)
+verify key first => TypeError ERR_INVALID_ARG_TYPE | TypeError [ERR_INVALID_ARG_TYPE]: The "signature" argument must be of type string or an instance of ArrayBuffer, Buffer, TypedArray, or DataView. Received type number (5)
+hash after digest with a wrong encoding => Error ERR_CRYPTO_HASH_FINALIZED | Error [ERR_CRYPTO_HASH_FINALIZED]: Digest already called
+hash with a wrong encoding => gives 0cc175b9c0f1b6a831c399e269772661
+createHash options => gives Hash
+hash.update class => TypeError ERR_INVALID_ARG_TYPE | TypeError [ERR_INVALID_ARG_TYPE]: The "data" argument must be of type string or an instance of Buffer, TypedArray, or DataView. Received an instance of Mine
+timingSafeEqual storage => TypeError ERR_INVALID_ARG_TYPE | TypeError: The "buf2" argument must be an instance of ArrayBuffer, Buffer, TypedArray, or DataView.

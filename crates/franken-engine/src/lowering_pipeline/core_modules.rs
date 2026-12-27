@@ -341,6 +341,9 @@ mod tests {
             );
             let mut expected = globals.clone();
             let mut protected = BTreeSet::from(["globalThis".to_string()]);
+            if module != CoreModule::Constants {
+                protected.insert("%NodeError".to_string());
+            }
             if has_dependencies {
                 expected.insert(PLACEHOLDERS[0].0.to_string());
                 protected.insert(DEPENDENCY_INTRINSIC.to_string());

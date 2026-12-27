@@ -168,7 +168,11 @@ mod tests {
         .unwrap();
         assert_eq!(
             super::super::super::tests::free_names(&mut source),
-            BTreeSet::from(["globalThis".into(), "%StreamNextTick".into()]),
+            BTreeSet::from([
+                "globalThis".into(),
+                "%NodeError".into(),
+                "%StreamNextTick".into()
+            ]),
         );
         assert_eq!(INSTALLER.expression().unwrap(), pristine);
         assert_eq!(

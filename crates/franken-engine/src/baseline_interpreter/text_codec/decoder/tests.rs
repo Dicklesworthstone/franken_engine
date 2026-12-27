@@ -360,8 +360,12 @@ fn invalid_input_is_rejected_before_carry_or_provenance_is_changed() {
     core.set_register_label(0, Label::Secret).unwrap();
     assert!(matches!(
         core.text_codec_method(None, "decode", decoder, RegRange { start: 0, count: 2 }),
-        Err(InterpreterError::TypeError { .. })
+        Err(InterpreterError::UncaughtException { value })
+            if value.contains("The \"list\" argument must be an instance of")
     ));
+    // The call that failed joins the labels of its operands: see `decode of no
+    // bytes` in tests/ifc_implicit_flow_channels_kbhh6_63.rs.
+    assert!(core.pending_exception.is_some());
     assert_eq!(
         core.heap[id.0 as usize]
             .text_decoder_slots()
@@ -369,7 +373,6 @@ fn invalid_input_is_rejected_before_carry_or_provenance_is_changed() {
         carry
     );
     assert_eq!(core.object_mutation_labels.get(&id).cloned(), label);
-    assert!(core.pending_exception.is_none());
     assert_eq!(
         core.estimated_memory_bytes(),
         core.recompute_estimated_memory_bytes()

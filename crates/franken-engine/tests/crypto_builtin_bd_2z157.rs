@@ -1632,9 +1632,12 @@ fn generate_key_pair_sync_rejects_unknown_algorithms_and_invalid_options_bd_53l8
         "unknown curve must raise the typed argument error, got {unknown:?}"
     );
 
-    let options = eval_crypto_error("require('crypto').generateKeyPairSync('ed25519', null);");
+    // Node 22 takes `null` apart; the fixtures `error_stacks/crypto_codes` have
+    // what each release says.
+    let options = eval_crypto_error("require('crypto').generateKeyPairSync('ed25519', 5);");
     assert!(
-        options.contains("options argument must be an object"),
+        options
+            .contains("The \"options\" argument must be of type object. Received type number (5)"),
         "non-object options must be refused, got {options:?}"
     );
 }
@@ -1714,11 +1717,11 @@ fn invalid_key_options_and_throwing_getters_do_not_consume_entropy_bd_53l89() {
     for (expression, expected) in [
         (
             "crypto.generateKeyPairSync('ed25519', null)",
-            "options argument",
+            "Cannot destructure property 'publicKeyEncoding' of 'options' as it is null.",
         ),
         (
             "crypto.generateKeyPairSync('ed25519', [])",
-            "options argument",
+            "The \"options\" argument must be of type object. Received an instance of Array",
         ),
         ("crypto.generateKeyPairSync('ec', {})", "namedCurve"),
         (

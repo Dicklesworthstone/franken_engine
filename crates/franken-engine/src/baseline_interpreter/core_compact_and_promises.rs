@@ -3718,7 +3718,8 @@ impl InterpreterCore {
             // `TypeError` in JS.
             InterpreterError::TypeError { .. }
             | InterpreterError::ConstAssignment { .. }
-            | InterpreterError::DynamicImportAttributeRejected { .. } => Some("TypeError"),
+            | InterpreterError::DynamicImportAttributeRejected { .. }
+            | InterpreterError::RequireSpecifierNotString { .. } => Some("TypeError"),
             InterpreterError::RangeError { .. } | InterpreterError::StackOverflow { .. } => {
                 Some("RangeError")
             }
@@ -3855,12 +3856,24 @@ impl InterpreterCore {
             InterpreterError::ConstAssignment { .. } => {
                 "Assignment to constant variable.".to_string()
             }
+            InterpreterError::RequireSpecifierNotString { got } => {
+                format!("The \"id\" argument must be of type string. Received {got}")
+            }
             _ => err
                 .javascript_type_error()
                 .unwrap_or_else(|| err.to_string()),
         };
         // Only the name of a `SystemError` is special; its class is `Error`.
         let class = if name == "SystemError" { "Error" } else { name };
+        let shown_code = match err {
+            InterpreterError::HostFilesystem { code, .. }
+            | InterpreterError::DynamicImportAttributeRejected { code, .. } => Some(code.as_str()),
+            InterpreterError::RequireSpecifierNotString { .. } => Some("ERR_INVALID_ARG_TYPE"),
+            InterpreterError::TypeError { .. } if message.starts_with(node_errors::WRONG_THIS) => {
+                Some("ERR_INVALID_THIS")
+            }
+            _ => None,
+        };
         let prototype = self.ensure_builtin_prototype(class)?;
         let error_id = self.alloc_object_with_prototype(Some(prototype))?;
         self.initialize_error_like_object(error_id, name, message)?;
@@ -3872,10 +3885,8 @@ impl InterpreterCore {
         if let Some(call) = failed_call {
             self.set_object_property(error_id, "errno".to_string(), Value::Int(call.errno))?;
         }
-        if let InterpreterError::HostFilesystem { code, .. }
-        | InterpreterError::DynamicImportAttributeRejected { code, .. } = err
-        {
-            self.set_object_property(error_id, "code".to_string(), Value::str(code.as_str()))?;
+        if let Some(code) = shown_code {
+            self.show_error_code(error_id, code)?;
         }
         if let Some(call) = failed_call {
             let fields = [
@@ -16390,10 +16401,18 @@ impl InterpreterCore {
             Value::Undefined
         };
         let specifier = match spec_val {
+            Value::Str(specifier) if specifier.is_empty() => {
+                let message = "The argument 'id' must be a non-empty string. Received ''";
+                return Err(self.throw_buffer_node_error(
+                    "TypeError",
+                    "ERR_INVALID_ARG_VALUE",
+                    message.to_string(),
+                ));
+            }
             Value::Str(specifier) => specifier,
             other => {
                 return Err(InterpreterError::RequireSpecifierNotString {
-                    got: other.type_name().to_string(),
+                    got: self.node_received_description_in(module, &other),
                 });
             }
         };
@@ -16471,8 +16490,7 @@ impl InterpreterCore {
     ) -> InterpreterError {
         let error = self.throw_js_error(name, message);
         if let Some(Value::Object(error_id)) = self.pending_exception.clone()
-            && let Err(failure) =
-                self.set_object_property(error_id, "code".to_string(), Value::str(code))
+            && let Err(failure) = self.show_error_code(error_id, code)
         {
             return failure;
         }

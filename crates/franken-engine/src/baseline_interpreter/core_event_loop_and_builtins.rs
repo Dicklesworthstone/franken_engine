@@ -6148,33 +6148,10 @@ impl InterpreterCore {
         &mut self,
         heap_checkpoint: usize,
         memory_checkpoint: u64,
-        error_prototype_existed: bool,
-        type_error_prototype_existed: bool,
-        range_error_prototype_existed: bool,
     ) {
         self.pending_exception = None;
         self.pending_exception_label = Label::Public;
-        self.rollback_heap_to_len(heap_checkpoint);
-        let remove_error =
-            !error_prototype_existed && self.builtin_prototypes.contains_key("Error");
-        let remove_type_error =
-            !type_error_prototype_existed && self.builtin_prototypes.contains_key("TypeError");
-        let remove_range_error =
-            !range_error_prototype_existed && self.builtin_prototypes.contains_key("RangeError");
-        if remove_error || remove_type_error || remove_range_error {
-            self.mutate_builtin_prototypes(|prototypes| {
-                if remove_error {
-                    prototypes.remove("Error");
-                }
-                if remove_type_error {
-                    prototypes.remove("TypeError");
-                }
-                if remove_range_error {
-                    prototypes.remove("RangeError");
-                }
-            });
-        }
-        self.estimated_memory_bytes = memory_checkpoint;
+        self.rollback_heap_and_new_prototypes(heap_checkpoint, memory_checkpoint);
     }
 
     /// Dispatch one source-authenticated Buffer instance observation.
@@ -6239,9 +6216,6 @@ impl InterpreterCore {
         };
         let heap_checkpoint = self.heap.len();
         let memory_checkpoint = self.estimated_memory_bytes;
-        let error_prototype_existed = self.builtin_prototypes.contains_key("Error");
-        let type_error_prototype_existed = self.builtin_prototypes.contains_key("TypeError");
-        let range_error_prototype_existed = self.builtin_prototypes.contains_key("RangeError");
         let outcome = match capability {
             "builtin:BufferObjectToString" => self.buffer_to_string(module, receiver, method_args),
             "builtin:BufferObjectReadUInt32LE" => {
@@ -6258,9 +6232,6 @@ impl InterpreterCore {
                         self.rollback_buffer_object_error_publication(
                             heap_checkpoint,
                             memory_checkpoint,
-                            error_prototype_existed,
-                            type_error_prototype_existed,
-                            range_error_prototype_existed,
                         );
                         return Err(resource_error);
                     }
@@ -6271,9 +6242,6 @@ impl InterpreterCore {
                     self.rollback_buffer_object_error_publication(
                         heap_checkpoint,
                         memory_checkpoint,
-                        error_prototype_existed,
-                        type_error_prototype_existed,
-                        range_error_prototype_existed,
                     );
                     return Err(resource_error);
                 }
@@ -6286,9 +6254,6 @@ impl InterpreterCore {
                         self.rollback_buffer_object_error_publication(
                             heap_checkpoint,
                             memory_checkpoint,
-                            error_prototype_existed,
-                            type_error_prototype_existed,
-                            range_error_prototype_existed,
                         );
                         return Err(resource_error);
                     }
@@ -6297,9 +6262,6 @@ impl InterpreterCore {
                     self.rollback_buffer_object_error_publication(
                         heap_checkpoint,
                         memory_checkpoint,
-                        error_prototype_existed,
-                        type_error_prototype_existed,
-                        range_error_prototype_existed,
                     );
                     return Err(resource_error);
                 }
@@ -6312,9 +6274,6 @@ impl InterpreterCore {
                         self.rollback_buffer_object_error_publication(
                             heap_checkpoint,
                             memory_checkpoint,
-                            error_prototype_existed,
-                            type_error_prototype_existed,
-                            range_error_prototype_existed,
                         );
                         return Err(resource_error);
                     }
@@ -6325,22 +6284,13 @@ impl InterpreterCore {
                     self.rollback_buffer_object_error_publication(
                         heap_checkpoint,
                         memory_checkpoint,
-                        error_prototype_existed,
-                        type_error_prototype_existed,
-                        range_error_prototype_existed,
                     );
                     return Err(resource_error);
                 }
                 Err(error)
             }
             Err(error) => {
-                self.rollback_buffer_object_error_publication(
-                    heap_checkpoint,
-                    memory_checkpoint,
-                    error_prototype_existed,
-                    type_error_prototype_existed,
-                    range_error_prototype_existed,
-                );
+                self.rollback_buffer_object_error_publication(heap_checkpoint, memory_checkpoint);
                 Err(error)
             }
         }
@@ -6524,15 +6474,8 @@ impl InterpreterCore {
         code: &str,
         message: String,
     ) -> InterpreterError {
-        let thrown = match self.construct_buffer_node_error(name, code, message) {
-            Ok(value) => value,
-            Err(err) => return err,
-        };
-        self.pending_exception = Some(thrown.clone());
-        self.pending_exception_label = Label::Public;
-        InterpreterError::UncaughtException {
-            value: self.uncaught_exception_description(&thrown),
-        }
+        let made = self.construct_node_error(name, code, message);
+        self.throw_made_error(made)
     }
 
     /// `EventEmitter.call(object, options)`, as a constructor written without
@@ -6614,19 +6557,6 @@ impl InterpreterCore {
         ))
     }
 
-    pub(super) fn construct_buffer_node_error(
-        &mut self,
-        name: &str,
-        code: &str,
-        message: String,
-    ) -> Result<Value, InterpreterError> {
-        let prototype = self.ensure_builtin_prototype(name)?;
-        let error_id = self.alloc_object_with_prototype(Some(prototype))?;
-        self.initialize_error_like_object(error_id, name, message)?;
-        self.set_object_property(error_id, "code".to_string(), Value::str(code))?;
-        Ok(Value::Object(error_id))
-    }
-
     /// bd-9vouw.96: `btoa`/`atob` (the HTML Standard's base64 pair, Node
     /// globals) and ES2020 B.2.1 `escape`/`unescape`, over the argument's
     /// UTF-16 code units. The argument converts as a template substitution
@@ -6679,30 +6609,8 @@ impl InterpreterCore {
         Ok(Value::Str(JsString::from_code_units(&result)))
     }
 
-    /// Node throws a DOMException named InvalidCharacterError (legacy code
-    /// 5) from btoa/atob. This engine has no DOMException, so the thrown
-    /// value is an Error with that `name`, Node's message and `code` 5.
-    pub(super) fn throw_invalid_character_error(&mut self, message: &str) -> InterpreterError {
-        let thrown = (|| -> Result<Value, InterpreterError> {
-            let prototype = self.ensure_builtin_prototype("Error")?;
-            let error_id = self.alloc_object_with_prototype(Some(prototype))?;
-            self.initialize_error_like_object(
-                error_id,
-                "InvalidCharacterError",
-                message.to_string(),
-            )?;
-            self.set_object_property(error_id, "code".to_string(), Value::Int(5))?;
-            Ok(Value::Object(error_id))
-        })();
-        let thrown = match thrown {
-            Ok(value) => value,
-            Err(err) => return err,
-        };
-        self.pending_exception = Some(thrown.clone());
-        self.pending_exception_label = Label::Public;
-        InterpreterError::UncaughtException {
-            value: self.uncaught_exception_description(&thrown),
-        }
+    fn throw_invalid_character_error(&mut self, message: &str) -> InterpreterError {
+        self.throw_dom_exception(message, "InvalidCharacterError", Label::Public)
     }
 
     pub(super) fn check_buffer_temporary_bytes(
@@ -6855,35 +6763,6 @@ impl InterpreterCore {
         self.alloc_fresh_buffer_object(length, None, live_temporary_bytes)
     }
 
-    pub(super) fn buffer_numeric_length(
-        &self,
-        value: &Value,
-        argument: &str,
-        nan_is_zero: bool,
-    ) -> Result<usize, InterpreterError> {
-        let number = match value {
-            Value::Int(value) => *value as f64,
-            Value::Float(value) => value.inner(),
-            other => {
-                return Err(InterpreterError::TypeError {
-                    expected: format!("Buffer {argument} argument of type number"),
-                    got: other.type_name().to_string(),
-                });
-            }
-        };
-        let number = if number.is_nan() && nan_is_zero {
-            0.0
-        } else {
-            number
-        };
-        if !number.is_finite() || number < 0.0 {
-            return Err(InterpreterError::RangeError {
-                message: format!("Buffer {argument} must be a finite non-negative number"),
-            });
-        }
-        self.admit_buffer_length(number.trunc() as u64)
-    }
-
     /// The size argument of `Buffer.alloc` and its variants. As in Node, a
     /// fraction is dropped and anything but a number from 0 to 2 ** 53 - 1 is
     /// refused. A legal size that cannot be allocated is a RangeError too.
@@ -6892,23 +6771,13 @@ impl InterpreterCore {
         let number = match &value {
             Value::Int(number) => *number as f64,
             Value::Float(number) => number.inner(),
-            other => return Err(self.buffer_number_expected("size", other)),
+            other => return Err(self.argument_type_error(None, "size", "of type number", other)),
         };
         if !(0.0..=MAX_SAFE_INTEGER as f64).contains(&number) {
             let wanted = format!(">= 0 && <= {MAX_SAFE_INTEGER}");
             return Err(self.number_out_of_range("size", &wanted, number));
         }
-        self.buffer_numeric_length(&value, "size", false)
-    }
-
-    /// Node's complaint about an argument that has to be a number.
-    fn buffer_number_expected(&mut self, name: &str, value: &Value) -> InterpreterError {
-        let received = self.node_received_description(value);
-        self.throw_buffer_node_error(
-            "TypeError",
-            "ERR_INVALID_ARG_TYPE",
-            format!("The \"{name}\" argument must be of type number. Received {received}"),
-        )
+        self.admit_buffer_length(number.trunc() as u64)
     }
 
     /// What `util` says of the system's errors: `('name' | 'message', err)`
@@ -7265,7 +7134,9 @@ impl InterpreterCore {
     ) -> Result<Value, InterpreterError> {
         // Node treats an omitted, empty, or non-string encoding as UTF-8.
         let encoding = match self.builtin_arg(args, 1)? {
-            Some(Value::Str(encoding)) if !encoding.is_empty() => encoding.to_ascii_lowercase(),
+            Some(Value::Str(encoding)) if !encoding.is_empty() => {
+                self.known_buffer_encoding(encoding.to_string())?
+            }
             _ => "utf8".to_string(),
         };
         let bytes = self.decode_buffer_string(text, &encoding)?;
@@ -7285,7 +7156,7 @@ impl InterpreterCore {
         source: &Value,
     ) -> Result<Value, InterpreterError> {
         let received = self.node_received_description_in(module, source);
-        let error = self.construct_buffer_node_error(
+        let error = self.construct_node_error(
             "TypeError",
             "ERR_INVALID_ARG_TYPE",
             format!(
@@ -7428,23 +7299,6 @@ impl InterpreterCore {
         Ok(Value::Object(view_id))
     }
 
-    /// Node's complaint about an argument of a Buffer function that has to be
-    /// `wanted`.
-    fn buffer_argument_error(
-        &mut self,
-        module: Option<&Ir3Module>,
-        name: &str,
-        wanted: &str,
-        value: &Value,
-    ) -> InterpreterError {
-        let received = self.node_received_description_in(module, value);
-        self.throw_buffer_node_error(
-            "TypeError",
-            "ERR_INVALID_ARG_TYPE",
-            format!("The \"{name}\" argument must be {wanted}. Received {received}"),
-        )
-    }
-
     pub(super) fn buffer_byte_length(
         &mut self,
         module: Option<&Ir3Module>,
@@ -7513,10 +7367,10 @@ impl InterpreterCore {
                 } else if let Some(view) = &object.data_view {
                     view.byte_length
                 } else {
-                    return Err(self.buffer_argument_error(module, "string", WANTED, &value));
+                    return Err(self.argument_type_error(module, "string", WANTED, &value));
                 }
             }
-            other => return Err(self.buffer_argument_error(module, "string", WANTED, other)),
+            other => return Err(self.argument_type_error(module, "string", WANTED, other)),
         };
         Ok(Value::Int(i64::try_from(length).unwrap_or(i64::MAX)))
     }
@@ -7543,7 +7397,7 @@ impl InterpreterCore {
         let list_id = match &list {
             Value::Object(id) if self.generic_is_array(*id)? => *id,
             _ => {
-                return Err(self.buffer_argument_error(
+                return Err(self.argument_type_error(
                     module,
                     "list",
                     "an instance of Array",
@@ -7595,7 +7449,7 @@ impl InterpreterCore {
             // Every element is checked, also one there is no room left for.
             let element = self.buffer_concat_element(module, &list, list_id, index)?;
             let Ok(view) = self.buffer_like_view(&element) else {
-                return Err(self.buffer_argument_error(
+                return Err(self.argument_type_error(
                     module,
                     &format!("list[{index}]"),
                     "an instance of Buffer or Uint8Array",
@@ -7635,19 +7489,8 @@ impl InterpreterCore {
 
     /// The second argument of `Buffer.concat`.
     fn buffer_concat_length(&mut self, value: &Value) -> Result<usize, InterpreterError> {
-        let number = match value {
-            Value::Int(number) => *number as f64,
-            Value::Float(number) => number.inner(),
-            other => return Err(self.buffer_number_expected("length", other)),
-        };
-        let wanted = if number.fract() != 0.0 {
-            "an integer".to_string()
-        } else if !(0.0..=MAX_SAFE_INTEGER as f64).contains(&number) {
-            format!(">= 0 && <= {MAX_SAFE_INTEGER}")
-        } else {
-            return self.admit_buffer_length(number as u64);
-        };
-        Err(self.number_out_of_range("length", &wanted, number))
+        let length = self.integer_argument("length", value, 0..=MAX_SAFE_INTEGER)?;
+        self.admit_buffer_length(length.unsigned_abs())
     }
 
     pub(super) fn compare_buffer_bytes(left: &[u8], right: &[u8]) -> i64 {
@@ -7664,8 +7507,8 @@ impl InterpreterCore {
     ) -> Result<Value, InterpreterError> {
         let left = self.builtin_arg(args, 0)?.unwrap_or(Value::Undefined);
         let right = self.builtin_arg(args, 1)?.unwrap_or(Value::Undefined);
-        let left_view = self.buffer_like_view(&left)?;
-        let right_view = self.buffer_like_view(&right)?;
+        let left_view = self.buffer_argument_view("buf1", &left)?;
+        let right_view = self.buffer_argument_view("buf2", &right)?;
         let label = self
             .binary_storage_label_ref(left_view.buffer)
             .cloned()
@@ -8223,7 +8066,7 @@ impl InterpreterCore {
     ) -> Result<Value, InterpreterError> {
         let (_, view) = self.buffer_receiver_view(receiver, "equals")?;
         let target = self.builtin_arg(args, 0)?.unwrap_or(Value::Undefined);
-        let target_view = self.buffer_like_view(&target)?;
+        let target_view = self.buffer_argument_view("otherBuffer", &target)?;
         if let Some(storage) = self.binary_storage_label_ref(target_view.buffer).cloned()
             && storage != Label::Public
         {
@@ -8241,65 +8084,58 @@ impl InterpreterCore {
     ) -> Result<Value, InterpreterError> {
         let (_, view) = self.buffer_receiver_view(receiver, "compare")?;
         let target = self.builtin_arg(args, 0)?.unwrap_or(Value::Undefined);
-        let target_view = self.buffer_like_view(&target)?;
+        let target_view = self.buffer_argument_view("target", &target)?;
         if let Some(storage) = self.binary_storage_label_ref(target_view.buffer).cloned()
             && storage != Label::Public
         {
             self.join_into_pending_hostcall_result_label(Some(storage))?;
         }
-        let target_start =
-            self.buffer_compare_bound_arg(args, 1, target_view.length, 0, "targetStart")?;
-        let target_end = self.buffer_compare_bound_arg(
-            args,
-            2,
-            target_view.length,
-            target_view.length,
-            "targetEnd",
-        )?;
-        let source_start = self.buffer_compare_bound_arg(args, 3, view.length, 0, "sourceStart")?;
-        let source_end =
-            self.buffer_compare_bound_arg(args, 4, view.length, view.length, "sourceEnd")?;
+        // A start may lie behind the end, an end not behind the bytes.
+        const ANY: usize = MAX_SAFE_INTEGER as usize;
+        let target_start = self.buffer_bound(args, 1, "targetStart", 0, ANY)?;
+        let target_end =
+            self.buffer_bound(args, 2, "targetEnd", target_view.length, target_view.length)?;
+        let source_start = self.buffer_bound(args, 3, "sourceStart", 0, ANY)?;
+        let source_end = self.buffer_bound(args, 4, "sourceEnd", view.length, view.length)?;
         let source = self.typed_array_view_bytes(&view)?;
         let target = self.typed_array_view_bytes(&target_view)?;
         Ok(Value::Int(Self::compare_buffer_bytes(
-            &source[source_start..source_end.max(source_start)],
-            &target[target_start..target_end.max(target_start)],
+            source.get(source_start..source_end).unwrap_or_default(),
+            target.get(target_start..target_end).unwrap_or_default(),
         )))
     }
 
-    pub(super) fn buffer_compare_bound_arg(
-        &self,
-        args: RegRange,
-        offset: u32,
-        length: usize,
-        default: usize,
-        field: &str,
-    ) -> Result<usize, InterpreterError> {
-        let Some(value) = self.builtin_arg(args, offset)? else {
-            return Ok(default);
-        };
-        if matches!(value, Value::Undefined) {
-            return Ok(default);
+    /// The bytes of an argument that has to be a Buffer or another Uint8Array.
+    fn buffer_argument_view(
+        &mut self,
+        name: &str,
+        value: &Value,
+    ) -> Result<TypedArrayView, InterpreterError> {
+        match self.buffer_like_view(value) {
+            Err(InterpreterError::TypeError { .. }) => Err(self.argument_type_error(
+                None,
+                name,
+                "an instance of Buffer or Uint8Array",
+                value,
+            )),
+            view => view,
         }
-        let bound = self.buffer_numeric_length(&value, field, true)?;
-        if bound > length {
-            return Err(InterpreterError::RangeError {
-                message: format!("Buffer.compare {field} {bound} exceeds length {length}"),
-            });
-        }
-        Ok(bound)
     }
 
-    pub(super) fn buffer_integer_offset(
-        &self,
+    /// The argument `name`, a whole number from 0 to `maximum`. `undefined`
+    /// stands for `default`.
+    fn buffer_bound(
+        &mut self,
         args: RegRange,
-        offset: u32,
+        index: u32,
+        name: &str,
+        default: usize,
+        maximum: usize,
     ) -> Result<usize, InterpreterError> {
-        let value = match self.builtin_arg(args, offset)? {
-            None | Some(Value::Undefined) => Value::Int(0),
-            Some(value) => value,
-        };
-        self.typed_array_index_from_value(TypedArrayKind::Uint8, "offset", &value)
+        match self.builtin_arg(args, index)? {
+            None | Some(Value::Undefined) => Ok(default),
+            Some(value) => self.buffer_fill_bound(name, &value, maximum),
+        }
     }
 
     pub(super) fn buffer_read_integer_offset(
@@ -8738,45 +8574,35 @@ impl InterpreterCore {
         args: RegRange,
     ) -> Result<Value, InterpreterError> {
         let (_, view) = self.buffer_receiver_view(receiver, "write")?;
-        let Some(Value::Str(text)) = self.builtin_arg(args, 0)? else {
-            return Err(self.throw_buffer_node_error(
-                "TypeError",
-                "ERR_INVALID_ARG_TYPE",
-                "The \"string\" argument must be of type string".to_string(),
-            ));
-        };
         let length = view.byte_length;
-        let mut encoding = "utf8".to_string();
-        let mut offset = 0usize;
-        let mut count = length;
-        match self.builtin_arg(args, 1)? {
-            None | Some(Value::Undefined) => {}
-            Some(Value::Str(name)) => encoding = name.to_string(),
-            Some(_) => {
-                offset = self.buffer_integer_offset(args, 1)?;
-                if offset > length {
-                    return Err(self.throw_buffer_node_error(
-                        "RangeError",
-                        "ERR_OUT_OF_RANGE",
-                        format!(
-                            "The value of \"offset\" is out of range. It must be >= 0 && <= {length}. Received {offset}"
-                        ),
-                    ));
-                }
+        let mut encoding = self.builtin_arg(args, 3)?.unwrap_or(Value::Undefined);
+        let (mut offset, mut count) = (0, length);
+        match (self.builtin_arg(args, 1)?, self.builtin_arg(args, 2)?) {
+            (None | Some(Value::Undefined), _) => encoding = Value::Undefined,
+            (Some(name @ Value::Str(_)), None | Some(Value::Undefined)) => encoding = name,
+            (Some(_), given) => {
+                offset = self.buffer_bound(args, 1, "offset", 0, length)?;
                 count = length - offset;
-                match self.builtin_arg(args, 2)? {
-                    None | Some(Value::Undefined) => {}
-                    Some(Value::Str(name)) => encoding = name.to_string(),
-                    Some(_) => {
-                        count = count.min(self.buffer_integer_offset(args, 2)?);
-                        if let Some(Value::Str(name)) = self.builtin_arg(args, 3)? {
-                            encoding = name.to_string();
-                        }
-                    }
+                match given {
+                    Some(name @ Value::Str(_)) => encoding = name,
+                    _ => count = count.min(self.buffer_bound(args, 2, "length", count, length)?),
                 }
             }
         }
-        let encoding = encoding.to_ascii_lowercase();
+        // As in Node, whatever counts as false stands for utf8.
+        let encoding = if encoding.is_truthy() {
+            let name = self.value_to_string(&encoding);
+            self.known_buffer_encoding(name)?
+        } else {
+            "utf8".to_string()
+        };
+        let Some(Value::Str(text)) = self.builtin_arg(args, 0)? else {
+            return Err(self.throw_native_node_error(
+                "TypeError",
+                "ERR_INVALID_ARG_TYPE",
+                "argument must be a string",
+            ));
+        };
         let start =
             view.byte_offset
                 .checked_add(offset)
@@ -8995,7 +8821,7 @@ impl InterpreterCore {
         let (offset, end) = if matches!(offset, Value::Undefined) {
             (0, view.byte_length)
         } else {
-            let offset = self.buffer_fill_bound("offset", &offset, 9_007_199_254_740_991)?;
+            let offset = self.buffer_fill_bound("offset", &offset, MAX_SAFE_INTEGER as usize)?;
             let end = if matches!(end, Value::Undefined) {
                 view.byte_length
             } else {
@@ -9134,53 +8960,55 @@ impl InterpreterCore {
         value: &Value,
         maximum: usize,
     ) -> Result<usize, InterpreterError> {
-        let number = match value {
-            Value::Int(number) => *number as f64,
-            Value::Float(number) => number.inner(),
-            other => return Err(self.buffer_number_expected(name, other)),
-        };
-        let wanted = if !number.is_finite() || number.fract() != 0.0 {
-            "an integer".to_string()
-        } else if number < 0.0 || number > maximum as f64 {
-            format!(">= 0 && <= {maximum}")
-        } else {
-            return Ok(number as usize);
-        };
-        Err(self.number_out_of_range(name, &wanted, number))
+        let maximum = i64::try_from(maximum).unwrap_or(MAX_SAFE_INTEGER);
+        let bound = self.integer_argument(name, value, 0..=maximum)?;
+        Ok(usize::try_from(bound).unwrap_or(usize::MAX))
     }
 
+    /// `buf.copy(target, targetStart, sourceStart, sourceEnd)`. The target may
+    /// be any typed array or a `DataView`; the numbers count its bytes.
     pub(super) fn buffer_copy(
         &mut self,
+        module: &Ir3Module,
         receiver: Value,
         args: RegRange,
     ) -> Result<Value, InterpreterError> {
         let (source_id, source_view) = self.buffer_receiver_view(receiver, "copy")?;
         let target = self.builtin_arg(args, 0)?.unwrap_or(Value::Undefined);
-        let Value::Object(target_id) = target else {
-            return Err(InterpreterError::TypeError {
-                expected: "Buffer or Uint8Array copy target".to_string(),
-                got: target.type_name().to_string(),
-            });
+        let target_id = match &target {
+            Value::Object(id) if self.view_range(*id).is_some() => Some(*id),
+            _ => None,
         };
-        let target_view = self
-            .typed_array_view_for_object(target_id)?
-            .ok_or_else(|| InterpreterError::TypeError {
-                expected: "Buffer or Uint8Array copy target".to_string(),
-                got: "ordinary object".to_string(),
-            })?;
-        if target_view.kind != TypedArrayKind::Uint8 {
-            return Err(InterpreterError::TypeError {
-                expected: "Buffer or Uint8Array copy target".to_string(),
-                got: target_view.kind.type_name().to_string(),
-            });
-        }
-        let target_start = self.buffer_copy_bound_arg(args, 1, target_view.length, 0)?;
-        let source_start = self.buffer_copy_source_start_arg(args, 2, source_view.length)?;
-        let source_end =
-            self.buffer_copy_bound_arg(args, 3, source_view.length, source_view.length)?;
+        let Some(target_id) = target_id else {
+            return Err(self.argument_type_error(
+                None,
+                "target",
+                "an instance of Buffer or Uint8Array",
+                &target,
+            ));
+        };
+        let length = source_view.byte_length;
+        let target_start = self.buffer_copy_bound(module, args, 1, "targetStart", 0, None)?;
+        let source_start =
+            self.buffer_copy_bound(module, args, 2, "sourceStart", 0, Some(length))?;
+        let source_end = self.buffer_copy_bound(module, args, 3, "sourceEnd", length, None)?;
+        // Converting a position can run the program, which can resize or
+        // detach either buffer.
+        let views = (
+            self.typed_array_view_for_object(source_id)?,
+            self.view_range(target_id),
+        );
+        let (Some(source_view), Some((target_buffer, target_first, target_length))) = views else {
+            return Ok(Value::Int(0));
+        };
+        let length = source_view.byte_length;
         let count = source_end
+            .min(length)
             .saturating_sub(source_start)
-            .min(target_view.length.saturating_sub(target_start));
+            .min(target_length.saturating_sub(target_start));
+        if count == 0 {
+            return Ok(Value::Int(0));
+        }
         let source_offset = source_view
             .byte_offset
             .checked_add(source_start)
@@ -9193,14 +9021,13 @@ impl InterpreterCore {
                 .ok_or_else(|| InterpreterError::RangeError {
                     message: "Buffer copy source range overflows host address space".to_string(),
                 })?;
-        let target_offset = target_view
-            .byte_offset
-            .checked_add(target_start)
-            .ok_or_else(|| InterpreterError::RangeError {
-                message: "Buffer copy target offset overflows host address space".to_string(),
-            })?;
-        if count != 0
-            && source_view.buffer != target_view.buffer
+        let target_offset =
+            target_first
+                .checked_add(target_start)
+                .ok_or_else(|| InterpreterError::RangeError {
+                    message: "Buffer copy target offset overflows host address space".to_string(),
+                })?;
+        if source_view.buffer != target_buffer
             && self.binary_storage_label_ref(source_id) > self.binary_storage_label_ref(target_id)
         {
             let label = self.authenticated_buffer_backing_label(source_id, 2)?;
@@ -9209,62 +9036,58 @@ impl InterpreterCore {
         self.copy_buffer_range(
             source_view.buffer,
             source_offset..source_limit,
-            target_view.buffer,
+            target_buffer,
             target_offset,
             OverlappingCopy::Snapshot,
         )?;
         Ok(Value::Int(i64::try_from(count).unwrap_or(i64::MAX)))
     }
 
-    pub(super) fn buffer_copy_bound_arg(
-        &self,
-        args: RegRange,
-        offset: u32,
-        length: usize,
-        default: usize,
-    ) -> Result<usize, InterpreterError> {
-        let Some(value) = self.builtin_arg(args, offset)? else {
-            return Ok(default);
-        };
-        if matches!(value, Value::Undefined) {
-            return Ok(default);
-        }
-        if Self::coerce_to_float(&value).is_some_and(f64::is_infinite) {
-            return Ok(0);
-        }
-        let bound = Self::value_as_integer(&value);
-        if bound < 0 {
-            return Err(InterpreterError::RangeError {
-                message: "Buffer.copy bounds must be non-negative".to_string(),
-            });
-        }
-        Ok(usize::try_from(bound).unwrap_or(usize::MAX).min(length))
+    /// The buffer, the first byte and the length of a typed array or a
+    /// `DataView`.
+    fn view_range(&self, id: ObjectId) -> Option<(ObjectId, usize, usize)> {
+        let object = self.heap.get(id.0 as usize)?;
+        let typed = object.typed_array.as_deref();
+        let data = object.data_view.as_deref();
+        typed
+            .map(|view| (view.buffer, view.byte_offset, view.byte_length))
+            .or_else(|| data.map(|view| (view.buffer, view.byte_offset, view.byte_length)))
     }
 
-    pub(super) fn buffer_copy_source_start_arg(
-        &self,
+    /// The argument `name` of `copy`. Node converts it to a number, rounds it
+    /// down, and has 0 for what is none.
+    fn buffer_copy_bound(
+        &mut self,
+        module: &Ir3Module,
         args: RegRange,
-        offset: u32,
-        length: usize,
+        index: u32,
+        name: &str,
+        default: usize,
+        maximum: Option<usize>,
     ) -> Result<usize, InterpreterError> {
-        let Some(value) = self.builtin_arg(args, offset)? else {
-            return Ok(0);
+        let value = match self.builtin_arg(args, index)? {
+            None | Some(Value::Undefined) => return Ok(default),
+            Some(value) => value,
         };
-        if matches!(value, Value::Undefined) {
-            return Ok(0);
+        let number = match value {
+            Value::Int(number) => number as f64,
+            Value::Float(number) => number.inner(),
+            value => self
+                .scoped_conversion(|core| core.conversion_to_number(Some(module), value, false))?,
+        };
+        let number = if number.is_finite() {
+            number.floor()
+        } else {
+            0.0
+        };
+        if number >= 0.0 && maximum.is_none_or(|maximum| number <= maximum as f64) {
+            return Ok(number as usize);
         }
-        if Self::coerce_to_float(&value).is_some_and(f64::is_infinite) {
-            return Ok(0);
-        }
-        let bound = Self::value_as_integer(&value);
-        if bound < 0 || usize::try_from(bound).map_or(true, |bound| bound > length) {
-            return Err(InterpreterError::RangeError {
-                message: format!(
-                    "Buffer.copy sourceStart must be between 0 and {length}, received {bound}"
-                ),
-            });
-        }
-        Ok(bound as usize)
+        let wanted = match maximum {
+            Some(maximum) => format!(">= 0 && <= {maximum}"),
+            None => ">= 0".to_string(),
+        };
+        Err(self.number_out_of_range(name, &wanted, number))
     }
 
     pub(super) fn buffer_to_json(&mut self, receiver: Value) -> Result<Value, InterpreterError> {
@@ -9333,12 +9156,11 @@ impl InterpreterCore {
     ) -> Result<Value, InterpreterError> {
         let (object_id, view) = self.buffer_receiver_view(receiver, "swap")?;
         if view.byte_length % width != 0 {
-            return Err(InterpreterError::RangeError {
-                message: format!(
-                    "Buffer size {} must be a multiple of {width} bytes",
-                    view.byte_length
-                ),
-            });
+            return Err(self.throw_buffer_node_error(
+                "RangeError",
+                "ERR_INVALID_BUFFER_SIZE",
+                format!("Buffer size must be a multiple of {}-bits", width * 8),
+            ));
         }
         let start = view.byte_offset;
         let end =

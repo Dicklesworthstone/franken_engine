@@ -3405,6 +3405,11 @@ impl InterpreterCore {
             BuiltinFunctionKind::ErrorPrototypeToString => {
                 self.error_prototype_to_string(module, receiver.unwrap_or(Value::Undefined))
             }
+            BuiltinFunctionKind::NodeErrorToString => self.node_error_text(
+                module,
+                &receiver.unwrap_or(Value::Undefined),
+                Some(&builtin.module_specifier),
+            ),
             BuiltinFunctionKind::ArrayBufferSlice => {
                 self.array_buffer_slice(module, receiver.unwrap_or(Value::Undefined), args, false)
             }
@@ -4805,7 +4810,7 @@ impl InterpreterCore {
                 false,
             ),
             BuiltinFunctionKind::BufferCopy => {
-                self.buffer_copy(receiver.unwrap_or(Value::Undefined), args)
+                self.buffer_copy(module, receiver.unwrap_or(Value::Undefined), args)
             }
             BuiltinFunctionKind::BufferToJson => {
                 self.buffer_to_json(receiver.unwrap_or(Value::Undefined))
@@ -9341,6 +9346,17 @@ impl InterpreterCore {
             return Ok(None);
         }
         self.retained_closure_module(closure_id, origin).map(Some)
+    }
+
+    /// The program that a closure was made in, whichever one runs now.
+    pub(super) fn closure_program(&self, closure_id: u32) -> Option<Arc<Ir3Module>> {
+        if let Some(handle) = self.closure_generated_function_artifacts.get(&closure_id) {
+            return self
+                .retained_generated_closure_module(closure_id, *handle)
+                .ok();
+        }
+        let origin = self.closure_module_origins.get(&closure_id)?;
+        self.retained_closure_module(closure_id, origin).ok()
     }
 
     /// Resolve the immutable retained program for a closure provenance key.

@@ -716,6 +716,23 @@ fn an_engine_fault_in_a_job_or_callback_is_an_error_with_its_place_as_in_node() 
     as_node::matches_node("error_stacks", "rejections", DIFFERENT);
 }
 
+/// The errors of Node's own functions: their class, `code` and text, and that
+/// `String(error)` and `stack` name the code where Node's JavaScript made the
+/// error, but not where C++, OpenSSL or the system did (bd-s71sk).
+#[test]
+fn errors_of_the_api_name_their_code_as_in_node() {
+    as_node::matches_node("error_stacks", "codes", DIFFERENT);
+    as_node::matches_node("error_stacks", "tags", DIFFERENT);
+    as_node::matches_node("error_stacks", "url_errors", DIFFERENT);
+}
+
+#[test]
+fn misuse_of_web_classes_and_crypto_is_refused_as_in_node() {
+    as_node::matches_node("error_stacks", "web_codes", DIFFERENT);
+    as_node::matches_node("error_stacks", "crypto_codes", DIFFERENT);
+    as_node::matches_node("error_stacks", "more_codes", DIFFERENT);
+}
+
 const DIFFERENT: &[Different] = &[
     Different {
         program: "first_line",
@@ -769,6 +786,66 @@ const DIFFERENT: &[Different] = &[
         why: "The engine keeps the place of calls and `throw` only. A fault of \
               another operation names the file without a line, or the start of \
               the line for `for`-`of` and for a conversion in a template.",
+    },
+    Different {
+        program: "codes",
+        releases: &[],
+        rows: &["AbortSignal.any object =>", "AbortSignal.any function =>"],
+        why: "The engine's own TypeError says that the value is not iterable, and \
+              has no code.",
+    },
+    Different {
+        program: "tags",
+        releases: &[],
+        rows: &["createPublicKey =>"],
+        why: "The error has no `opensslErrorStack`, `library` and `reason`.",
+    },
+    Different {
+        program: "tags",
+        releases: &[],
+        rows: &["require missing =>"],
+        why: "The error has no `requireStack` (bd-39tdc).",
+    },
+    Different {
+        program: "tags",
+        releases: &[],
+        rows: &[
+            "pipeline aborted =>",
+            "events.once aborted =>",
+            "timers aborted =>",
+        ],
+        why: "The same properties, but `name` before `code` or inherited.",
+    },
+    Different {
+        program: "web_codes",
+        releases: &["node22"],
+        rows: &[
+            "decode wide options null =>",
+            "decode options number =>",
+            "decode options string =>",
+            "decode options boolean =>",
+            "decode options symbol =>",
+            "decode wrong input and options =>",
+        ],
+        why: "Node 22 takes any value for the options of `decode`. The engine \
+              refuses what Node 24 and 26 refuse.",
+    },
+    Different {
+        program: "web_codes",
+        releases: &["node26"],
+        rows: &["encode on undefined =>"],
+        why: "Node 26's text quotes a line of its own source.",
+    },
+    Different {
+        program: "web_codes",
+        releases: &[],
+        rows: &[
+            "any, iterator number =>",
+            "any, iterator gives number =>",
+            "any, next missing =>",
+        ],
+        why: "The engine's own TypeError says what is wrong with the iterator, \
+              and has no code.",
     },
 ];
 

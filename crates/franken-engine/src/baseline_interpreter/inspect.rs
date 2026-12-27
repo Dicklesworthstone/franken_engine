@@ -3184,19 +3184,16 @@ impl InterpreterCore {
                 if let Some(metadata) = self.closure_method_metadata.get(id) {
                     return metadata.name.to_string();
                 }
-                let Some(module) = module else {
+                let owner = match module {
+                    Some(module) => self.foreign_closure_module(value, module).ok().flatten(),
+                    None => self.closure_program(*id),
+                };
+                let Some(program) = owner.as_deref().or(module) else {
                     return String::new();
                 };
-                let owner = self.foreign_closure_module(value, module).ok().flatten();
                 self.closure_function_index(*id)
                     .ok()
-                    .and_then(|index| {
-                        Self::function_name_or_length(
-                            owner.as_deref().unwrap_or(module),
-                            index,
-                            "name",
-                        )
-                    })
+                    .and_then(|index| Self::function_name_or_length(program, index, "name"))
                     .map(|name| self.value_to_string(&name))
                     .unwrap_or_default()
             }

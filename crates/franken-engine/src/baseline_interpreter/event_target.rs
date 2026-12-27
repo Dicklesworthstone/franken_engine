@@ -251,6 +251,10 @@ const DOM_EXCEPTION_CODES: [(&str, i64); 21] = [
     ("DataCloneError", 25),
 ];
 
+/// Another receiver than an `AbortController`, whose signal is private.
+const NO_CONTROLLER: &str =
+    "Cannot read private member #signal from an object whose class did not declare it";
+
 /// Event phase constants (DOM 2.2), on `Event`.
 pub(super) const EVENT_PHASE_CONSTANTS: [(&str, i64); 4] = [
     ("NONE", 0),
@@ -284,20 +288,33 @@ impl InterpreterCore {
             }
             "Event" | "CustomEvent" => {
                 let Some(event_type) = self.builtin_arg(args, 0)? else {
-                    return Err(InterpreterError::TypeError {
-                        expected: format!("the \"type\" argument of new {name}()"),
-                        got: "no argument".to_string(),
-                    });
+                    return Err(self.throw_buffer_node_error(
+                        "TypeError",
+                        "ERR_MISSING_ARGS",
+                        "The \"type\" argument must be specified".to_string(),
+                    ));
                 };
-                let event_type =
-                    self.event_family_to_string_observed(module, event_type, &mut label)?;
                 let init = self.builtin_arg(args, 1)?.unwrap_or(Value::Undefined);
+                let is_array = matches!(&init, Value::Object(id)
+                    if self.heap.get(id.0 as usize).is_some_and(|object| object.is_array));
+                if !matches!(init, Value::Undefined | Value::Null)
+                    && (is_array || init.is_callable() || !init.is_object_like())
+                {
+                    return Err(self.argument_type_error(
+                        Some(module),
+                        "options",
+                        "of type object",
+                        &init,
+                    ));
+                }
                 let bubbles =
                     self.event_init_flag_observed(module, &init, "bubbles", &mut label)?;
                 let cancelable =
                     self.event_init_flag_observed(module, &init, "cancelable", &mut label)?;
                 let composed =
                     self.event_init_flag_observed(module, &init, "composed", &mut label)?;
+                let event_type =
+                    self.event_family_to_string_observed(module, event_type, &mut label)?;
                 let detail = if name == "CustomEvent" && init.is_object_like() {
                     let detail_key = RuntimePropertyKey::String(JsString::from("detail"));
                     if let Value::Object(init_id) = init {
@@ -339,19 +356,28 @@ impl InterpreterCore {
                 }
                 Ok(Value::Object(controller))
             }
-            "AbortSignal" => Err(InterpreterError::TypeError {
-                expected: "AbortSignal from AbortController or its statics".to_string(),
-                got: "Illegal constructor".to_string(),
-            }),
+            "AbortSignal" => Err(self.throw_buffer_node_error(
+                "TypeError",
+                "ERR_ILLEGAL_CONSTRUCTOR",
+                "Illegal constructor".to_string(),
+            )),
             "DOMException" => {
+                // The second argument is the name, or an object with the name
+                // and a cause.
+                let options = self.builtin_arg(args, 1)?.unwrap_or(Value::Undefined);
+                let is_object = options.is_object_like() && !options.is_callable();
+                let name = if is_object {
+                    self.event_init_member_observed(module, &options, "name", &mut label)?
+                } else if matches!(options, Value::Undefined) {
+                    Value::str("Error")
+                } else {
+                    options
+                };
                 let message = match self.builtin_arg(args, 0)?.unwrap_or(Value::Undefined) {
                     Value::Undefined => String::new(),
                     value => self.event_family_to_string_observed(module, value, &mut label)?,
                 };
-                let name = match self.builtin_arg(args, 1)?.unwrap_or(Value::Undefined) {
-                    Value::Undefined => "Error".to_string(),
-                    value => self.event_family_to_string_observed(module, value, &mut label)?,
-                };
+                let name = self.event_family_to_string_observed(module, name, &mut label)?;
                 let error = self.alloc_dom_exception(&message, &name)?;
                 if label != Label::Public {
                     self.join_object_mutation_label(error, &label)?;
@@ -362,9 +388,13 @@ impl InterpreterCore {
                             &label,
                         )?;
                     }
-                    self.replace_pending_hostcall_result_label(Some(label))?;
-                } else {
-                    self.clear_pending_hostcall_result_label();
+                }
+                self.clear_pending_hostcall_result_label();
+                if is_object {
+                    self.install_error_cause(Some(module), error, args)?;
+                }
+                if label != Label::Public {
+                    self.join_into_pending_hostcall_result_label(Some(label))?;
                 }
                 Ok(Value::Object(error))
             }
@@ -459,6 +489,7 @@ impl InterpreterCore {
         match specifier.as_str() {
             "EventTarget.addEventListener" => {
                 let target = self.event_target_receiver(&receiver, "addEventListener")?;
+                self.require_type_and_listener(args)?;
                 let (event_type, callback, options) = (arg(self, 0)?, arg(self, 1)?, arg(self, 2)?);
                 self.event_target_add_listener(
                     module,
@@ -475,10 +506,13 @@ impl InterpreterCore {
             }
             "EventTarget.removeEventListener" => {
                 let target = self.event_target_receiver(&receiver, "removeEventListener")?;
-                let event_type = arg(self, 0)?;
-                let event_type =
-                    self.event_family_to_string_observed(module, event_type, &mut call_label)?;
+                self.require_type_and_listener(args)?;
                 let callback = arg(self, 1)?;
+                if !self.is_event_listener(module, &callback)? {
+                    return Ok(Value::Undefined);
+                }
+                let event_type = arg(self, 0)?;
+                let event_type = self.listener_type(module, event_type, &mut call_label)?;
                 let options = arg(self, 2)?;
                 let capture =
                     self.event_listener_capture_observed(module, &options, &mut call_label)?;
@@ -494,7 +528,17 @@ impl InterpreterCore {
             }
             "EventTarget.dispatchEvent" => {
                 self.event_target_receiver(&receiver, "dispatchEvent")?;
-                let event = arg(self, 0)?;
+                let Some(event) = self.builtin_arg(args, 0)? else {
+                    return Err(self.throw_buffer_node_error(
+                        "TypeError",
+                        "ERR_MISSING_ARGS",
+                        "The \"event\" argument must be specified".to_string(),
+                    ));
+                };
+                if !matches!(event, Value::Object(id) if self.is_event(id)) {
+                    let wanted = "an instance of Event";
+                    return Err(self.argument_type_error(Some(module), "event", wanted, &event));
+                }
                 self.event_target_dispatch(module, &receiver, &event, &call_label)
             }
             "Event.preventDefault" => {
@@ -556,19 +600,14 @@ impl InterpreterCore {
                         .and_then(HeapObject::abort_controller_signal)
                     {
                         Some(signal) => (*id, signal),
-                        None => {
-                            return Err(InterpreterError::TypeError {
-                                expected: "AbortController receiver for abort".to_string(),
-                                got: receiver.type_name().to_string(),
-                            });
-                        }
+                        None => return Err(InterpreterError::type_error(NO_CONTROLLER)),
                     },
-                    other => {
-                        return Err(InterpreterError::TypeError {
-                            expected: "AbortController receiver for abort".to_string(),
-                            got: other.type_name().to_string(),
-                        });
+                    nullish @ (Value::Undefined | Value::Null) => {
+                        return Err(InterpreterError::type_error(format!(
+                            "Cannot read properties of {nullish} (reading '#signal')"
+                        )));
                     }
+                    _ => return Err(InterpreterError::type_error(NO_CONTROLLER)),
                 };
                 if let Some(ctrl_label) = self.object_mutation_labels.get(&controller_id) {
                     call_label = call_label.join(ctrl_label);
@@ -579,7 +618,7 @@ impl InterpreterCore {
                 Ok(Value::Undefined)
             }
             "AbortSignal.throwIfAborted" => {
-                let signal = self.abort_signal_receiver(&receiver, "throwIfAborted")?;
+                let signal = self.abort_signal_receiver(&receiver)?;
                 let slots = self.abort_signal_slots_cloned(signal)?;
                 if slots.aborted {
                     let mut label = self
@@ -605,18 +644,8 @@ impl InterpreterCore {
                 Ok(Value::Object(signal))
             }
             "AbortSignal.timeout" => {
-                let delay = match arg(self, 0)? {
-                    Value::Int(ms) if ms >= 0 => ms,
-                    Value::Float(ms) if ms.inner().is_finite() && ms.inner() >= 0.0 => {
-                        ms.inner() as i64
-                    }
-                    other => {
-                        return Err(InterpreterError::TypeError {
-                            expected: "a non-negative number of milliseconds".to_string(),
-                            got: other.type_name().to_string(),
-                        });
-                    }
-                };
+                let delay = arg(self, 0)?;
+                let delay = self.integer_argument("delay", &delay, 0..=i64::from(u32::MAX))?;
                 let signal = self.alloc_abort_signal()?;
                 let fire = Value::BuiltinFunction(BuiltinFunction {
                     kind: BuiltinFunctionKind::EventTargetMethod,
@@ -872,6 +901,24 @@ impl InterpreterCore {
         Ok(error)
     }
 
+    /// Throw `new DOMException(message, name)`.
+    pub(super) fn throw_dom_exception(
+        &mut self,
+        message: &str,
+        name: &str,
+        label: Label,
+    ) -> InterpreterError {
+        let thrown = match self.alloc_dom_exception(message, name) {
+            Ok(error) => Value::Object(error),
+            Err(error) => return error,
+        };
+        self.pending_exception = Some(thrown.clone());
+        self.pending_exception_label = label;
+        InterpreterError::UncaughtException {
+            value: self.uncaught_exception_description(&thrown),
+        }
+    }
+
     fn abort_reason_or_default(&mut self, reason: Value) -> Result<Value, InterpreterError> {
         Ok(match reason {
             Value::Undefined => {
@@ -1083,13 +1130,34 @@ impl InterpreterCore {
         call_label: &Label,
     ) -> Result<Value, InterpreterError> {
         self.clear_pending_hostcall_result_label();
-        let list = self.iterable_to_array(
-            Some(module),
-            RegRange {
-                start: args.start,
-                count: args.count.min(1),
-            },
-        )?;
+        let new_texts = self.config.node_builtins.major() >= 24;
+        let signals = self.arg_or_undefined(args, 0)?;
+        let list = if signals.is_object_like() {
+            self.iterable_to_array(
+                Some(module),
+                RegRange {
+                    start: args.start,
+                    count: args.count.min(1),
+                },
+            )
+        } else {
+            Err(InterpreterError::not_iterable(&signals))
+        };
+        let list = match list {
+            Err(InterpreterError::TypeError { .. }) => {
+                let message = if new_texts {
+                    "signals cannot be converted to sequence."
+                } else {
+                    "Value can not be converted to sequence."
+                };
+                return Err(self.throw_native_node_error(
+                    "TypeError",
+                    "ERR_INVALID_ARG_TYPE",
+                    message,
+                ));
+            }
+            list => list?,
+        };
         let mut any_label = call_label.clone();
         if let Some(iter_label) = self.take_pending_hostcall_result_label() {
             any_label = any_label.join(&iter_label);
@@ -1104,14 +1172,20 @@ impl InterpreterCore {
             any_label = any_label.join(list_label);
         }
         let mut sources = Vec::new();
-        for value in self.array_like_values(list)? {
+        for (index, value) in self.array_like_values(list)?.into_iter().enumerate() {
             match value {
                 Value::Object(id) if self.is_abort_signal(id) => sources.push(id),
+                _ if new_texts => {
+                    return Err(self.throw_native_node_error(
+                        "TypeError",
+                        "ERR_INVALID_ARG_TYPE",
+                        format!("signals[{index}] is not of type AbortSignal."),
+                    ));
+                }
                 other => {
-                    return Err(InterpreterError::TypeError {
-                        expected: "AbortSignal elements for AbortSignal.any".to_string(),
-                        got: other.type_name().to_string(),
-                    });
+                    let name = format!("signals[{index}]");
+                    let wanted = "an instance of AbortSignal";
+                    return Err(self.argument_type_error(Some(module), &name, wanted, &other));
                 }
             }
         }
@@ -1282,6 +1356,62 @@ impl InterpreterCore {
         outcome
     }
 
+    /// Node counts the arguments of `addEventListener` and
+    /// `removeEventListener` before it looks at them.
+    fn require_type_and_listener(&mut self, args: RegRange) -> Result<(), InterpreterError> {
+        if args.count >= 2 {
+            return Ok(());
+        }
+        Err(self.throw_buffer_node_error(
+            "TypeError",
+            "ERR_MISSING_ARGS",
+            "The \"type\" and \"listener\" arguments must be specified".to_string(),
+        ))
+    }
+
+    /// The type that `addEventListener` and `removeEventListener` are given.
+    fn listener_type(
+        &mut self,
+        module: &Ir3Module,
+        value: Value,
+        label: &mut Label,
+    ) -> Result<String, InterpreterError> {
+        let Value::Symbol(symbol) = value else {
+            return self.event_family_to_string_observed(module, value, label);
+        };
+        Err(if self.config.node_builtins.major() >= 24 {
+            self.throw_native_node_error(
+                "TypeError",
+                "ERR_INVALID_ARG_TYPE",
+                "Value is a Symbol and cannot be converted to a string.",
+            )
+        } else {
+            let shown = self.value_to_string(&Value::Symbol(symbol));
+            self.throw_buffer_node_error(
+                "TypeError",
+                "ERR_INVALID_ARG_VALUE",
+                format!("The argument 'value' is invalid. Received {shown}"),
+            )
+        })
+    }
+
+    /// Whether `callback` can listen. Null and undefined have no effect (Node
+    /// warns); other primitives are refused.
+    fn is_event_listener(
+        &mut self,
+        module: &Ir3Module,
+        callback: &Value,
+    ) -> Result<bool, InterpreterError> {
+        if matches!(callback, Value::Undefined | Value::Null) {
+            return Ok(false);
+        }
+        if callback.is_object_like() {
+            return Ok(true);
+        }
+        let wanted = "an instance of EventListener";
+        Err(self.argument_type_error(Some(module), "listener", wanted, callback))
+    }
+
     /// addEventListener(type, callback, options) (DOM 2.7.3).
     fn event_target_add_listener(
         &mut self,
@@ -1292,20 +1422,16 @@ impl InterpreterCore {
         options: Value,
         label: &mut Label,
     ) -> Result<(), InterpreterError> {
-        let event_type = self.event_family_to_string_observed(module, event_type, label)?;
-        // A null or undefined listener has no effect (Node warns).
-        if matches!(callback, Value::Undefined | Value::Null) {
-            return Ok(());
+        if !options.is_object_like()
+            && !matches!(options, Value::Undefined | Value::Null | Value::Bool(_))
+        {
+            let wanted = "of type object";
+            return Err(self.argument_type_error(Some(module), "options", wanted, &options));
         }
-        if !callback.is_object_like() {
-            return Err(InterpreterError::TypeError {
-                expected: "a function or an object with handleEvent as listener".to_string(),
-                got: callback.type_name().to_string(),
-            });
-        }
+        // Node's order: the options, the listener, the type.
+        let once = self.event_init_flag_observed(module, &options, "once", label)?;
         let capture = self.event_listener_capture_observed(module, &options, label)?;
-        let (once, passive, signal) = if options.is_object_like() {
-            let once = self.event_init_flag_observed(module, &options, "once", label)?;
+        let (passive, signal) = if options.is_object_like() {
             let passive = self.event_init_flag_observed(module, &options, "passive", label)?;
             let signal_key = RuntimePropertyKey::String(JsString::from("signal"));
             if let Value::Object(opt_id) = options {
@@ -1316,9 +1442,9 @@ impl InterpreterCore {
             if let Some(sig_get_label) = self.take_pending_hostcall_result_label() {
                 *label = label.join(&sig_get_label);
             }
-            (once, passive, signal)
+            (passive, signal)
         } else {
-            (false, false, Value::Undefined)
+            (false, Value::Undefined)
         };
         let signal = match signal {
             Value::Undefined => None,
@@ -1329,12 +1455,16 @@ impl InterpreterCore {
                 Some(id)
             }
             other => {
-                return Err(InterpreterError::TypeError {
-                    expected: "an AbortSignal as the signal option".to_string(),
-                    got: other.type_name().to_string(),
-                });
+                let wanted = "an instance of AbortSignal";
+                let error =
+                    self.argument_type_error(Some(module), "options.signal", wanted, &other);
+                return Err(self.error_about(label, error));
             }
         };
+        if !self.is_event_listener(module, &callback)? {
+            return Ok(());
+        }
+        let event_type = self.listener_type(module, event_type, label)?;
         if signal.is_some_and(|signal| self.abort_signal_is_aborted(signal)) {
             return Ok(());
         }
@@ -1388,7 +1518,7 @@ impl InterpreterCore {
             });
         }
         let signal = self.builtin_arg(args, 0)?.unwrap_or(Value::Undefined);
-        let signal = self.abort_signal_receiver(&signal, "addAbortListener")?;
+        let signal = self.abort_signal_receiver(&signal)?;
         let callback = self.builtin_arg(args, 1)?.unwrap_or(Value::Undefined);
         if !callback.is_callable() {
             return Err(InterpreterError::TypeError {
@@ -1895,22 +2025,17 @@ impl InterpreterCore {
         }
     }
 
-    fn abort_signal_receiver(
-        &self,
-        receiver: &Value,
-        method: &str,
-    ) -> Result<ObjectId, InterpreterError> {
+    fn abort_signal_receiver(&self, receiver: &Value) -> Result<ObjectId, InterpreterError> {
         match receiver {
             Value::Object(id) if self.is_abort_signal(*id) => Ok(*id),
-            other => Err(InterpreterError::TypeError {
-                expected: format!("AbortSignal receiver for {method}"),
-                got: other.type_name().to_string(),
-            }),
+            _ => Err(InterpreterError::type_error(format!(
+                "{}AbortSignal",
+                node_errors::WRONG_THIS
+            ))),
         }
     }
 
-    /// ToBoolean of `init[key]`, false for a missing init, joining the
-    /// property and getter IFC provenance into `label`.
+    /// ToBoolean of `init[key]`, false for a missing init.
     fn event_init_flag_observed(
         &mut self,
         module: &Ir3Module,
@@ -1918,9 +2043,21 @@ impl InterpreterCore {
         key: &str,
         label: &mut Label,
     ) -> Result<bool, InterpreterError> {
-        if !init.is_object_like() {
-            return Ok(false);
-        }
+        Ok(init.is_object_like()
+            && self
+                .event_init_member_observed(module, init, key, label)?
+                .is_truthy())
+    }
+
+    /// `init[key]`, joining the property and getter IFC provenance into
+    /// `label`.
+    fn event_init_member_observed(
+        &mut self,
+        module: &Ir3Module,
+        init: &Value,
+        key: &str,
+        label: &mut Label,
+    ) -> Result<Value, InterpreterError> {
         let prop_key = RuntimePropertyKey::String(JsString::from(key));
         if let Value::Object(init_id) = *init {
             *label = label.join(&self.runtime_property_label(init_id, &prop_key));
@@ -1930,7 +2067,7 @@ impl InterpreterCore {
         if let Some(get_label) = self.take_pending_hostcall_result_label() {
             *label = label.join(&get_label);
         }
-        Ok(value.is_truthy())
+        Ok(value)
     }
 
     fn event_family_to_string_observed(

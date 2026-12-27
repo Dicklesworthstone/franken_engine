@@ -21,11 +21,7 @@
 
   function failure(Base, code, message) {
     const error = new Base(message);
-    const descriptor = create(null);
-    descriptor.value = code;
-    descriptor.configurable = true;
-    descriptor.writable = true;
-    define(error, 'code', descriptor);
+    error.code = code;
     return error;
   }
   function received(value) {

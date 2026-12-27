@@ -3919,6 +3919,7 @@ fn an_error_that_names_protected_data_keeps_its_label() {
         ("error event, e.stack", "send((() => { try { new (require('events'))().emit('error', S); } catch (e) { return e.stack; } })());"),
         ("error event, inside, e.message", "send((() => { try { new (require('events'))().emit('error', {a: S}); } catch (e) { return e.message; } })());"),
         ("error event, own print, e.message", "send((() => { try { new (require('events'))().emit('error', {[Symbol.for('nodejs.util.inspect.custom')]() { return S; }}); } catch (e) { return e.message; } })());"),
+        ("error event, own print fails, e.message", "send((() => { try { new (require('events'))().emit('error', {[Symbol.for('nodejs.util.inspect.custom')]() { throw new Error(S); }, toString() { return S; }}); } catch (e) { return e.message; } })());"),
         ("error event, context", "send((() => { try { new (require('events'))().emit('error', S); } catch (e) { return e.context; } })());"),
         ("_extend", "send(require('util')._extend({}, {a: S}).a);"),
         ("_extend, name", "send(Object.keys(require('util')._extend({}, {[S]: 1}))[0]);"),
@@ -4764,6 +4765,9 @@ fn the_size_of_a_buffer_is_public_when_only_its_bytes_are_protected() {
         ("filter", "const o = { g: new Uint8Array([b]).filter((v) => v) }; if (o.g.length) emit(i);"),
         ("structuredClone", "const s = { g: new Uint8Array(1 + b) }; s.g[0] = 1; const o = structuredClone(s); if (o.g.length === 2) emit(i);"),
         ("validation", "const g = Buffer.alloc(512); g[b] = 128; if (require('buffer').isAscii(g.subarray(1))) emit(i);"),
+        ("decode of no bytes", "try { new TextDecoder().decode([new Uint8Array(1), true][b]); } catch { emit(i); }"),
+        ("code of that error", "try { new TextDecoder().decode([new Uint8Array(1), true][b]); } catch (e) { if (e.code) emit(i); }"),
+        ("options of decode", "try { new TextDecoder().decode(new Uint8Array(1), [{}, 5][b]); } catch { emit(i); }"),
         ("own valueOf", "const g = Buffer.alloc(1); g.valueOf = [() => g, () => 'ab'][b]; if (Buffer.from(g).length === 2) emit(i);"),
         ("the bytes", "const g = new Uint8Array(2); g[b] = 1; if (g[1]) emit(i);"),
     ]

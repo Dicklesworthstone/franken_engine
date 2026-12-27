@@ -1,0 +1,18 @@
+text => TypeError: Invalid URL | TypeError: Invalid URL | code="ERR_INVALID_URL" input="nope"
+number => TypeError: Invalid URL | TypeError: Invalid URL | code="ERR_INVALID_URL" input="5"
+object => TypeError: Invalid URL | TypeError: Invalid URL | code="ERR_INVALID_URL" input="x y"
+half a character => TypeError: Invalid URL | TypeError: Invalid URL | code="ERR_INVALID_URL" input="�"
+base => TypeError: Invalid URL | TypeError: Invalid URL | code="ERR_INVALID_URL" input="nope" base="also"
+base undefined => TypeError: Invalid URL | TypeError: Invalid URL | code="ERR_INVALID_URL" input="nope"
+base null => TypeError: Invalid URL | TypeError: Invalid URL | code="ERR_INVALID_URL" input="nope" base="null"
+base number => TypeError: Invalid URL | TypeError: Invalid URL | code="ERR_INVALID_URL" input="nope" base="5"
+good base => TypeError: Invalid URL | TypeError: Invalid URL | code="ERR_INVALID_URL" input="http://" base="http://a/"
+good base, URL => TypeError: Invalid URL | TypeError: Invalid URL | code="ERR_INVALID_URL" input="http://" base="http://a/b"
+parse => gives null
+canParse => gives false
+href => TypeError [ERR_INVALID_URL]: Invalid URL | TypeError [ERR_INVALID_URL]: Invalid URL | code="ERR_INVALID_URL" input="nope"
+url.parse => TypeError [ERR_INVALID_URL]: Invalid URL | TypeError [ERR_INVALID_URL]: Invalid URL | code="ERR_INVALID_URL" input="http://[/"
+url.format => TypeError [ERR_INVALID_URL]: Invalid URL | TypeError [ERR_INVALID_URL]: Invalid URL | code="ERR_INVALID_URL" input="http://[/"
+url.resolve => TypeError [ERR_INVALID_URL]: Invalid URL | TypeError [ERR_INVALID_URL]: Invalid URL | code="ERR_INVALID_URL" input="http://["
+url.resolve, second => TypeError [ERR_INVALID_URL]: Invalid URL | TypeError [ERR_INVALID_URL]: Invalid URL | code="ERR_INVALID_URL" input="http://["
+url.fileURLToPath => TypeError: Invalid URL | TypeError: Invalid URL | code="ERR_INVALID_URL" input="nope"

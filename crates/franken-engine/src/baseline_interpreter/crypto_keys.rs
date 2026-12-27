@@ -648,37 +648,41 @@ impl InterpreterCore {
         value: &Value,
         label: &Label,
     ) -> ResultOf<u32> {
-        let number = match value {
-            Value::Int(number) => *number as f64,
-            Value::Float(number) => number.inner(),
+        let number = self.crypto_integer_argument(name, value, 0..=i64::from(u32::MAX), label)?;
+        Ok(number as u32)
+    }
+
+    /// The argument `name` at `index`, which has to be a string.
+    pub(super) fn crypto_string_argument(
+        &mut self,
+        args: RegRange,
+        index: u32,
+        name: &str,
+        label: &Label,
+    ) -> ResultOf<JsString> {
+        match self.key_arg(args, index)? {
+            Value::Str(text) => Ok(text),
             other => {
-                let kind = if name.contains('.') {
-                    "property"
-                } else {
-                    "argument"
-                };
-                let subject = format!("\"{name}\" {kind}");
-                return Err(self.key_type_error(label, &subject, "of type number", other));
+                let subject = format!("\"{name}\" argument");
+                Err(self.key_type_error(label, &subject, "of type string", &other))
             }
-        };
-        if number.fract() == 0.0 && (0.0..=f64::from(u32::MAX)).contains(&number) {
-            return Ok(number as u32);
         }
-        // NaN and the infinities have no whole part either.
-        let wanted = if number.fract() == 0.0 {
-            ">= 0 && <= 4294967295"
-        } else {
-            "an integer"
-        };
-        let received = node_out_of_range_received(number);
-        Err(self.key_error(
-            label,
-            "RangeError",
-            "ERR_OUT_OF_RANGE",
-            format!(
-                "The value of \"{name}\" is out of range. It must be {wanted}. Received {received}"
-            ),
-        ))
+    }
+
+    /// The argument `name` at `index`, which has to be a string or bytes.
+    pub(super) fn crypto_input_argument(
+        &mut self,
+        args: RegRange,
+        index: u32,
+        name: &str,
+        label: &Label,
+    ) -> ResultOf<Value> {
+        let value = self.key_arg(args, index)?;
+        if self.is_text_or_bytes(&value) {
+            return Ok(value);
+        }
+        let subject = format!("\"{name}\" argument");
+        Err(self.key_type_error(label, &subject, KEY_TEXT_TYPES, &value))
     }
 
     /// The `options` argument, which must be an object that is not a list.
@@ -1636,15 +1640,7 @@ impl InterpreterCore {
 
     fn derive_hkdf(&mut self, args: RegRange, asynchronous: bool) -> ResultOf<Value> {
         let label = self.crypto_invocation_label(args)?;
-        let digest = self.key_arg(args, 0)?;
-        let Value::Str(digest_name) = &digest else {
-            return Err(self.key_type_error(
-                &label,
-                "\"digest\" argument",
-                "of type string",
-                &digest,
-            ));
-        };
+        let digest_name = self.crypto_string_argument(args, 0, "digest", &label)?;
         let key = self.key_arg(args, 1)?;
         let held = match &key {
             Value::Object(id) => match self.crypto_objects.get(id) {
@@ -1683,43 +1679,11 @@ impl InterpreterCore {
         }
         let [salt, info] = inputs;
         let length = self.key_arg(args, 4)?;
-        let length = match &length {
-            Value::Int(length) => *length as f64,
-            Value::Float(length) => length.inner(),
-            _ => {
-                return Err(self.key_type_error(
-                    &label,
-                    "\"length\" argument",
-                    "of type number",
-                    &length,
-                ));
-            }
-        };
-        let received = self
-            .value_to_js_string(&js_number_to_value(length))
-            .to_string();
-        let refusal = if length.fract() != 0.0 || !length.is_finite() {
-            Some(("length", "an integer", received))
-        } else if !(0.0..=CRYPTO_MAX_SAFE_INTEGER as f64).contains(&length) {
-            Some(("length", ">= 0 && <= 9007199254740991", received))
-        } else if info.len() > 1024 {
-            Some((
-                "info",
-                "must not contain more than 1024 bytes",
-                info.len().to_string(),
-            ))
-        } else {
-            None
-        };
-        if let Some((name, rule, received)) = refusal {
-            return Err(self.key_error(
-                &label,
-                "RangeError",
-                "ERR_OUT_OF_RANGE",
-                format!(
-                    "The value of \"{name}\" is out of range. It must be {rule}. Received {received}"
-                ),
-            ));
+        let length =
+            self.crypto_integer_argument("length", &length, 0..=CRYPTO_MAX_SAFE_INTEGER, &label)?;
+        if info.len() > 1024 {
+            let wanted = "must not contain more than 1024 bytes";
+            return Err(self.crypto_out_of_range("info", wanted, info.len() as f64, &label));
         }
         let callback = if asynchronous {
             let callback = self.key_arg(args, 5)?;
@@ -1727,8 +1691,8 @@ impl InterpreterCore {
         } else {
             None
         };
-        let Some(hash) = CryptoHashAlgorithm::parse(digest_name) else {
-            let digest = Self::crypto_diagnostic_fragment(digest_name);
+        let Some(hash) = CryptoHashAlgorithm::parse(&digest_name) else {
+            let digest = Self::crypto_diagnostic_fragment(&digest_name);
             return Err(self.key_error(
                 &label,
                 "TypeError",
@@ -1736,7 +1700,7 @@ impl InterpreterCore {
                 format!("Invalid digest: {digest}"),
             ));
         };
-        if length > (255 * hash.output_len()) as f64 {
+        if length > (255 * hash.output_len()) as i64 {
             return Err(self.key_error(
                 &label,
                 "RangeError",

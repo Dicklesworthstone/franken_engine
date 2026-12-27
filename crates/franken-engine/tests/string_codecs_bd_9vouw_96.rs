@@ -5,10 +5,8 @@
 //! program's own declaration of the name still wins. Expected strings are
 //! Node v22.2.0's completion values for the same programs.
 //!
-//! No-claim: Node throws a DOMException from btoa/atob; this engine throws
-//! an Error with the same `name` (InvalidCharacterError), message and `code`,
-//! so `e.constructor` is `Error`, not DOMException. `structuredClone` is
-//! still missing (bd-9vouw.96).
+//! That what they refuse is a DOMException, as in Node, is checked in
+//! `error_stack_trace_formatting.rs` (bd-s71sk).
 //!
 //! No mocks: real source through the public `HybridRouter::eval` path.
 

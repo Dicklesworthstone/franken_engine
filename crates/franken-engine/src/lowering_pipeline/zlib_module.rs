@@ -343,6 +343,7 @@ mod tests {
         let mut protected = BTreeSet::from(["globalThis".to_string()]);
         protected.extend(PLACEHOLDERS.iter().map(|(_, name)| (*name).into()));
         protected.insert("%NativeCoreDependency".into());
+        protected.insert("%NodeError".into());
         assert_eq!(
             free_names(
                 &mut module_source_with_runtime_sources(&names, PureModule::Zlib, true).unwrap()

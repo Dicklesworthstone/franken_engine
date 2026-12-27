@@ -375,7 +375,8 @@ impl InterpreterCore {
     }
 
     /// The first line of a `stack` as `Error.prototype.toString` makes it, from
-    /// the `name` and `message` that the error has or inherits as data.
+    /// the `name` and `message` that the error has or inherits as data. An error
+    /// that shows its code has the present `code` there.
     fn plain_first_line(&self, error: ObjectId) -> (JsString, Label) {
         let read = |key: &str| match self.chain_data_property(error, key) {
             None | Some(Value::Undefined | Value::Accessor { .. }) => None,
@@ -387,14 +388,21 @@ impl InterpreterCore {
         let mut label = self
             .runtime_property_label(error, &"name".into())
             .join(&self.runtime_property_label(error, &"message".into()));
-        for key in ["name", "message"] {
+        for key in ["name", "message", "code"] {
             if let Some(value) = self.chain_data_property(error, key)
                 && let Some(contents) = self.dynamic_argument_label_ref(value)
             {
                 label = label.join(contents);
             }
         }
-        let line = if name.is_empty() {
+        let line = if self.shown_error_code(error).is_some() {
+            label = label.join(&self.runtime_property_label(error, &"code".into()));
+            let code = read("code").unwrap_or_else(|| JsString::from("undefined"));
+            name.concat(&JsString::from(" ["))
+                .concat(&code)
+                .concat(&JsString::from("]: "))
+                .concat(&message)
+        } else if name.is_empty() {
             message
         } else if message.is_empty() {
             name
@@ -408,7 +416,11 @@ impl InterpreterCore {
     /// conversions run, and what they throw reaches the reader.
     fn first_line(&mut self, module: &Ir3Module, error: ObjectId) -> ResultOf<(JsString, Label)> {
         let earlier = self.take_pending_hostcall_result_label();
-        let line = self.error_prototype_to_string(module, Value::Object(error));
+        let line = if self.shown_error_code(error).is_some() {
+            self.node_error_text(module, &Value::Object(error), None)
+        } else {
+            self.error_prototype_to_string(module, Value::Object(error))
+        };
         let label = self
             .take_pending_hostcall_result_label()
             .unwrap_or(Label::Public);

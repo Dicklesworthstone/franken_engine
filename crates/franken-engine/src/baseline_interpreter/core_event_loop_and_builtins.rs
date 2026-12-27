@@ -81,6 +81,7 @@ impl HostObjectSlots {
     fn dynamic_value_label(&self) -> Option<&Label> {
         match self {
             Self::DisposableStack(stack) => Some(&stack.label),
+            Self::CommonJsParent { label, .. } => Some(label),
             Self::RegExpStringIterator(iterator) => Some(&iterator.subject_label),
             _ => None,
         }
@@ -16407,6 +16408,10 @@ impl InterpreterCore {
                                 }
                             }
                         }
+                        HostObjectSlots::CommonJsParent {
+                            value: Value::Object(parent),
+                            ..
+                        } => visit_child(*parent),
                         HostObjectSlots::RegExpStringIterator(rsi) => {
                             if let Value::Object(re_id) = rsi.regexp {
                                 visit_child(re_id);
@@ -16450,6 +16455,7 @@ impl InterpreterCore {
                         HostObjectSlots::TextDecoder(_)
                         | HostObjectSlots::FetchHeaders(_)
                         | HostObjectSlots::TimerHandle(_)
+                        | HostObjectSlots::CommonJsParent { .. }
                         // Recovering identity does not inspect captured
                         // environments or an exotic object's runtime state.
                         | HostObjectSlots::CallableIdentity(_)

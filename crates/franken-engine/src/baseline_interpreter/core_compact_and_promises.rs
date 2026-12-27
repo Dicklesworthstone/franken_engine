@@ -16243,12 +16243,9 @@ impl InterpreterCore {
                 }
             };
             match outcome {
-                Err(InterpreterError::ModuleResolutionFailed { reason, .. }) => Err(self
-                    .throw_module_resolution_failure(
-                        request.as_ref(),
-                        &reason,
-                        ImportStyle::Require,
-                    )),
+                Err(InterpreterError::ModuleResolutionFailed { reason, .. }) => {
+                    self.require_failure(module, args.start, request.as_ref(), &reason)
+                }
                 outcome => outcome,
             }
         })();
@@ -16402,14 +16399,118 @@ impl InterpreterCore {
         })?;
         match self.require_module_from(module, &specifier, loaded_from) {
             // Node names the request as written, not the resolved path.
-            Err(InterpreterError::ModuleResolutionFailed { reason, .. }) => Err(self
-                .throw_module_resolution_failure(
-                    specifier.as_ref(),
-                    &reason,
-                    ImportStyle::Require,
-                )),
+            Err(InterpreterError::ModuleResolutionFailed { reason, .. }) => {
+                self.require_failure(module, args.start, specifier.as_ref(), &reason)
+            }
             result => result,
         }
+    }
+
+    /// Only CommonJS lookup misses have a require stack. Raw IR host calls
+    /// without a wrapper retain their resolver diagnostic. Import failures
+    /// and package policy errors have different codes and messages.
+    fn require_failure(
+        &mut self,
+        module: &Ir3Module,
+        request_register: u32,
+        specifier: &str,
+        reason: &ModuleResolutionFailureReason,
+    ) -> Result<Value, InterpreterError> {
+        let issuer = self
+            .current_module_specifier
+            .as_deref()
+            .and_then(|id| self.module_state.modules.get(id))
+            .and_then(|record| record.cjs_module_object);
+        let Some(issuer) = issuer.filter(|_| {
+            !specifier.starts_with("node:")
+                && matches!(
+                    reason,
+                    ModuleResolutionFailureReason::ModuleNotFound
+                        | ModuleResolutionFailureReason::BareSpecifiersNotSupported
+                )
+        }) else {
+            return Err(self.throw_module_resolution_failure(
+                specifier,
+                reason,
+                ImportStyle::Require,
+            ));
+        };
+        let observation = self.begin_property_observation([request_register])?;
+        // A filename getter can detach an ancestor while its earlier
+        // filenames are still held by the native stack builder.
+        self.gc_nested_request = None;
+        let mut scratch = 0;
+        let mut message = StringOutputBuffer::default();
+        let result = (|| {
+            let mut names = Vec::new();
+            let mut seen = BTreeSet::new();
+            let mut owner = Value::Object(issuer);
+            while owner.is_truthy() {
+                self.json_charge_work()?;
+                if let Value::Object(id) = &owner {
+                    StringOutputBuffer::reserve(
+                        self,
+                        &mut scratch,
+                        MEMORY_ESTIMATE_MAP_ENTRY_BYTES,
+                    )?;
+                    if !seen.insert(*id) {
+                        break;
+                    }
+                }
+                let count = names.len() + 1;
+                StringOutputBuffer::grow_vec(
+                    self,
+                    &mut names,
+                    count,
+                    u32::MAX as usize,
+                    &mut scratch,
+                )?;
+                let filename = self.require_resolve_get(module, &owner, "filename".into())?;
+                let name = if filename.is_truthy() {
+                    filename
+                } else {
+                    self.require_resolve_get(module, &owner, "id".into())?
+                };
+                StringOutputBuffer::reserve(self, &mut scratch, Self::estimate_value_bytes(&name))?;
+                names.push(name);
+                // A public getter or a lookalike's .parent cannot redirect
+                // this walk. Only the module's private parent slot can.
+                owner = self.cjs_parent(&owner)?;
+                self.observe_scoped_callback_result()?;
+            }
+
+            // Node gathers the values before joining them. A custom toString
+            // can run guest code, so keep its order and the original values.
+            message.push_text(self, "Cannot find module '")?;
+            message.push_text(self, specifier)?;
+            message.push_text(self, "'\nRequire stack:")?;
+            for name in &names {
+                message.push_text(self, "\n- ")?;
+                if !name.is_nullish() {
+                    let text = self.generic_to_js_string(Some(module), name.clone())?;
+                    self.observe_scoped_callback_result()?;
+                    message.push(self, &text)?;
+                }
+            }
+            let text = message.finish(self)?;
+            let label = self.json_parse_context_label()?;
+            let stack = self.alloc_protocol_array_with_label(&names, &label)?;
+            let prototype = self.ensure_builtin_prototype("Error")?;
+            let error = self.alloc_object_with_prototype(Some(prototype))?;
+            self.initialize_error_object_with_label(
+                error,
+                NativeErrorKind::Error,
+                Some(text),
+                &label,
+                None,
+            )?;
+            self.set_object_property(error, "code".into(), Value::str("MODULE_NOT_FOUND"))?;
+            self.json_store_parsed_property(error, "requireStack".into(), Value::Object(stack))?;
+            Err(self.throw_guest_value(Value::Object(error), label)?)
+        })();
+        message.release(self);
+        self.json_release_temporary(scratch);
+        self.finish_property_read_observation(observation, result)
     }
 
     /// Preserve the catchable Node code of an admitted resolution outcome.
@@ -16823,6 +16924,99 @@ mod require_search_expansion_budget_tests {
         let mut core = InterpreterCore::new(config, "require-search-budget");
         core.current_module_specifier = Some("/sandbox/entry.cjs".to_string());
         core
+    }
+
+    #[test]
+    fn require_stack_bounds_cycles_releases_scratch_and_preserves_labels() {
+        use crate::ir_contract::Ir0Module;
+        use crate::lowering_pipeline::{LoweringContext, lower_ir0_to_ir3};
+        use crate::parser_api_stability::parse_script;
+
+        let mut core = core();
+        core.config
+            .granted_capabilities
+            .insert(RuntimeCapability::HeapAllocate);
+        let entry = "/sandbox/entry.cjs";
+        let module = lower_ir0_to_ir3(
+            &Ir0Module::from_syntax_tree(parse_script("0;").unwrap(), entry),
+            &LoweringContext::new("require-stack", "missing", "native"),
+        )
+        .unwrap()
+        .ir3;
+        core.ensure_module_record(&module, entry).unwrap();
+        let wrapper = core
+            .alloc_cjs_module_object(&module, entry, None, Value::Undefined)
+            .unwrap();
+        core.module_state
+            .modules
+            .get_mut(entry)
+            .unwrap()
+            .cjs_module_object = Some(wrapper);
+        core.write_reg_with_label(1, Value::Object(wrapper), Label::Secret)
+            .unwrap();
+        core.set_cjs_parent(
+            Some(Value::Object(wrapper)),
+            RegRange { start: 1, count: 1 },
+        )
+        .unwrap();
+        core.clear_pending_hostcall_result_label();
+        core.write_reg(0, Value::str("./absent")).unwrap();
+        let fail = |core: &mut InterpreterCore| {
+            core.require_failure(
+                &module,
+                0,
+                "./absent",
+                &ModuleResolutionFailureReason::ModuleNotFound,
+            )
+            .expect_err("missing dependency")
+        };
+        core.json_reserve_temporary(13).unwrap();
+        let limit = core.config.max_total_memory_bytes;
+        core.config.max_total_memory_bytes = core.estimated_memory_bytes() + 16;
+        assert!(matches!(
+            fail(&mut core),
+            InterpreterError::MemoryBudgetExceeded { .. }
+        ));
+        assert!(core.pending_exception.is_none());
+        assert_eq!(core.json_parse_temporary_bytes, 13);
+        core.config.max_total_memory_bytes = limit;
+        let work = core.config.instruction_budget;
+        core.config.instruction_budget = 0;
+        assert!(matches!(
+            fail(&mut core),
+            InterpreterError::BudgetExhausted { .. }
+        ));
+        assert!(core.pending_exception.is_none());
+        assert_eq!(core.json_parse_temporary_bytes, 13);
+        core.config.instruction_budget = work;
+        assert!(matches!(
+            fail(&mut core),
+            InterpreterError::UncaughtException { .. }
+        ));
+        assert_eq!(core.json_parse_temporary_bytes, 13);
+        core.json_release_temporary(13);
+        let Some(Value::Object(error)) = core.pending_exception else {
+            panic!("expected a catchable Error");
+        };
+        assert_eq!(core.pending_exception_label, Label::Secret);
+        let Some(Value::Object(stack)) = core.heap[error.0 as usize]
+            .properties
+            .get("requireStack")
+            .cloned()
+        else {
+            panic!("expected the requireStack array");
+        };
+        assert_eq!(core.read_array_like_values(stack), [Value::str(entry)]);
+        for (object, key) in [(error, "message"), (error, "requireStack"), (stack, "0")] {
+            assert_eq!(
+                core.own_stored_runtime_property_label(object, &key.into()),
+                Label::Secret
+            );
+        }
+        assert_eq!(
+            core.estimated_memory_bytes(),
+            core.recompute_estimated_memory_bytes()
+        );
     }
 
     #[test]

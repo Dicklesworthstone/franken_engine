@@ -1245,8 +1245,8 @@ fn hostcall_module_require_rejects_bare_specifier() {
     );
 }
 
-/// A failed `require` throws `Error: Cannot find module '<specifier>'` with
-/// the engine's resolution reason on the next line (bd-9vouw.188).
+/// A raw IR host call has no CommonJS wrapper to name. It retains the
+/// engine's resolution reason on the next line (bd-9vouw.188).
 fn assert_module_not_found(
     err: &InterpreterError,
     specifier: &str,
@@ -1262,6 +1262,27 @@ fn assert_module_not_found(
         }
         other => panic!("expected the MODULE_NOT_FOUND Error, got {other:?}"),
     }
+}
+
+/// Node names only the CommonJS callers, starting with the file containing
+/// the failed require. The importing main.mjs is not a CommonJS parent.
+fn assert_cjs_miss(err: &InterpreterError, specifier: &str, callers: &[&std::path::Path]) {
+    let paths = callers
+        .iter()
+        .map(|path| {
+            path.canonicalize()
+                .expect("CommonJS caller")
+                .display()
+                .to_string()
+        })
+        .collect::<Vec<_>>()
+        .join("\n- ");
+    assert_eq!(
+        err,
+        &InterpreterError::UncaughtException {
+            value: format!("Error: Cannot find module '{specifier}'\nRequire stack:\n- {paths}"),
+        }
+    );
 }
 
 #[test]
@@ -4189,11 +4210,7 @@ module.exports = value;",
             "module-require-relative-prefers-cjs-over-mjs-trace",
         )
         .expect_err("extensionless require must not infer .cjs or .mjs");
-    assert_module_not_found(
-        &err,
-        "./dep",
-        &ModuleResolutionFailureReason::ModuleNotFound,
-    );
+    assert_cjs_miss(&err, "./dep", &[&entry_path]);
 }
 
 #[test]
@@ -4384,11 +4401,7 @@ fn require_module_prefers_index_cjs_over_index_mjs_when_relative_from_cjs_entry(
     let err = lane
         .execute(&module, "module-require-relative-index-cjs-over-mjs-trace")
         .expect_err("directory require must not infer index.cjs or index.mjs");
-    assert_module_not_found(
-        &err,
-        "./inner",
-        &ModuleResolutionFailureReason::ModuleNotFound,
-    );
+    assert_cjs_miss(&err, "./inner", &[&entry_path]);
 }
 
 #[test]
@@ -4524,11 +4537,7 @@ fn require_module_prefers_index_cjs_over_index_mjs_for_parent_relative_directory
             "module-require-parent-relative-index-cjs-over-mjs-trace",
         )
         .expect_err("directory require must not infer index.cjs or index.mjs");
-    assert_module_not_found(
-        &err,
-        "../inner",
-        &ModuleResolutionFailureReason::ModuleNotFound,
-    );
+    assert_cjs_miss(&err, "../inner", &[&entry_path]);
 }
 
 #[test]
@@ -4588,11 +4597,7 @@ fn require_module_resolves_index_mjs_when_only_index_mjs_relative_from_cjs_entry
     let err = lane
         .execute(&module, "module-require-relative-index-mjs-only-trace")
         .expect_err("directory require must not infer index.mjs");
-    assert_module_not_found(
-        &err,
-        "./inner",
-        &ModuleResolutionFailureReason::ModuleNotFound,
-    );
+    assert_cjs_miss(&err, "./inner", &[&entry_path]);
 }
 
 #[test]
@@ -5708,11 +5713,7 @@ module.exports = value;",
             "module-require-nested-parent-dir-slash-cjs-over-mjs-trace",
         )
         .expect_err("directory require must not infer index.cjs or index.mjs");
-    assert_module_not_found(
-        &err,
-        "../pkg/",
-        &ModuleResolutionFailureReason::ModuleNotFound,
-    );
+    assert_cjs_miss(&err, "../pkg/", &[&inner_path, &entry_path]);
 }
 
 #[test]
@@ -5921,11 +5922,7 @@ module.exports = value;",
     let err = lane
         .execute(&module, "module-require-nested-parent-dir-mjs-only-trace")
         .expect_err("directory require must not infer index.mjs");
-    assert_module_not_found(
-        &err,
-        "../pkg",
-        &ModuleResolutionFailureReason::ModuleNotFound,
-    );
+    assert_cjs_miss(&err, "../pkg", &[&inner_path, &entry_path]);
 }
 
 #[test]
@@ -6134,11 +6131,7 @@ module.exports = value;",
             "module-require-nested-parent-extensionless-mjs-trace",
         )
         .expect_err("extensionless require must not infer .mjs");
-    assert_module_not_found(
-        &err,
-        "../dep",
-        &ModuleResolutionFailureReason::ModuleNotFound,
-    );
+    assert_cjs_miss(&err, "../dep", &[&inner_path, &entry_path]);
 }
 
 #[test]
@@ -6422,11 +6415,7 @@ module.exports = value;",
             "module-require-nested-parent-explicit-index-extensionless-mjs-trace",
         )
         .expect_err("extensionless require must not infer .mjs");
-    assert_module_not_found(
-        &err,
-        "../pkg/index",
-        &ModuleResolutionFailureReason::ModuleNotFound,
-    );
+    assert_cjs_miss(&err, "../pkg/index", &[&inner_path, &entry_path]);
 }
 
 #[test]
@@ -6570,11 +6559,7 @@ module.exports = value;",
             "module-require-nested-parent-explicit-index-slash-rejects-file-trace",
         )
         .expect_err("trailing slash requires a directory, not an extensionless file neighbor");
-    assert_module_not_found(
-        &err,
-        "../pkg/index/",
-        &ModuleResolutionFailureReason::ModuleNotFound,
-    );
+    assert_cjs_miss(&err, "../pkg/index/", &[&inner_path, &entry_path]);
 }
 
 #[test]
@@ -7185,11 +7170,7 @@ module.exports = value;",
             "module-require-nested-parent-dir-slash-mjs-only-trace",
         )
         .expect_err("directory require must not infer index.mjs");
-    assert_module_not_found(
-        &err,
-        "../pkg/",
-        &ModuleResolutionFailureReason::ModuleNotFound,
-    );
+    assert_cjs_miss(&err, "../pkg/", &[&inner_path, &entry_path]);
 }
 
 #[test]
@@ -7943,11 +7924,7 @@ module.exports = value;",
             "module-require-nested-dir-no-slash-prefers-mjs-trace",
         )
         .expect_err("directory require must not infer index.mjs");
-    assert_module_not_found(
-        &err,
-        "./pkg",
-        &ModuleResolutionFailureReason::ModuleNotFound,
-    );
+    assert_cjs_miss(&err, "./pkg", &[&inner_path, &entry_path]);
 }
 
 #[test]
@@ -8143,11 +8120,7 @@ module.exports = value;",
     let err = lane
         .execute(&module, "module-require-nested-extensionless-mjs-trace")
         .expect_err("extensionless require must not infer .mjs");
-    assert_module_not_found(
-        &err,
-        "./dep",
-        &ModuleResolutionFailureReason::ModuleNotFound,
-    );
+    assert_cjs_miss(&err, "./dep", &[&inner_path, &entry_path]);
 }
 
 #[test]
@@ -9010,11 +8983,7 @@ module.exports = value;",
             "module-require-nested-explicit-index-extensionless-mjs-trace",
         )
         .expect_err("extensionless require must not infer .mjs");
-    assert_module_not_found(
-        &err,
-        "./pkg/index",
-        &ModuleResolutionFailureReason::ModuleNotFound,
-    );
+    assert_cjs_miss(&err, "./pkg/index", &[&inner_path, &entry_path]);
 }
 
 #[test]
@@ -9304,11 +9273,7 @@ module.exports = value;",
             "module-require-nested-directory-index-prefers-nested-mjs-trace",
         )
         .expect_err("directory require must not infer index.mjs");
-    assert_module_not_found(
-        &err,
-        "./pkg/",
-        &ModuleResolutionFailureReason::ModuleNotFound,
-    );
+    assert_cjs_miss(&err, "./pkg/", &[&inner_path, &entry_path]);
 }
 
 #[test]
@@ -9569,11 +9534,7 @@ fn require_module_prefers_cjs_over_mjs_for_extensionless_specifier() {
     let err = lane
         .execute(&module, "module-require-prefers-cjs-trace")
         .expect_err("extensionless require must not infer .cjs or .mjs");
-    assert_module_not_found(
-        &err,
-        "./dep",
-        &ModuleResolutionFailureReason::ModuleNotFound,
-    );
+    assert_cjs_miss(&err, "./dep", &[&entry_path]);
 }
 
 #[test]
@@ -9685,11 +9646,7 @@ module.exports = value;",
     let err = lane
         .execute(&module, "module-require-index-cjs-trace")
         .expect_err("directory require must not infer index.cjs or index.mjs");
-    assert_module_not_found(
-        &err,
-        "./pkg",
-        &ModuleResolutionFailureReason::ModuleNotFound,
-    );
+    assert_cjs_miss(&err, "./pkg", &[&entry_path]);
 }
 
 #[test]
@@ -10119,11 +10076,7 @@ fn require_module_falls_back_to_mjs_for_extensionless_specifier() {
     let err = lane
         .execute(&module, "module-require-fallback-mjs-trace")
         .expect_err("extensionless require must not infer .mjs");
-    assert_module_not_found(
-        &err,
-        "./dep",
-        &ModuleResolutionFailureReason::ModuleNotFound,
-    );
+    assert_cjs_miss(&err, "./dep", &[&entry_path]);
 }
 
 #[test]
@@ -10176,11 +10129,7 @@ fn require_module_falls_back_to_index_mjs_for_directory_specifier() {
     let err = lane
         .execute(&module, "module-require-fallback-index-mjs-trace")
         .expect_err("directory require must not infer index.mjs");
-    assert_module_not_found(
-        &err,
-        "./pkg",
-        &ModuleResolutionFailureReason::ModuleNotFound,
-    );
+    assert_cjs_miss(&err, "./pkg", &[&entry_path]);
 }
 
 #[test]

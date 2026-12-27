@@ -570,6 +570,10 @@ impl InterpreterCore {
             }
             BuiltinFunctionKind::ErrorStackGetter => self.error_stack_getter(module, builtin),
             BuiltinFunctionKind::ErrorStackSetter => self.error_stack_setter(builtin, args),
+            BuiltinFunctionKind::CommonJsParentGetter => {
+                self.cjs_parent(receiver.as_ref().unwrap_or(&Value::Undefined))
+            }
+            BuiltinFunctionKind::CommonJsParentSetter => self.set_cjs_parent(receiver, args),
             BuiltinFunctionKind::CallSiteMethod => {
                 self.call_site_method(builtin, receiver.as_ref())
             }
@@ -5651,9 +5655,15 @@ impl InterpreterCore {
         self.widen_register_window(module)?;
         let snapshot = self.snapshot_module_execution()?;
         let previous_cjs_context = self.active_cjs_context.take();
-        let parent_module_object = previous_cjs_context
-            .as_ref()
-            .map(|context| context.module_object);
+        // A saved require can execute after its defining wrapper returned,
+        // even while another wrapper is evaluating. Dispatch has installed
+        // its true referrer in the current module slot.
+        let parent_module_object = snapshot
+            .current_module_specifier
+            .as_deref()
+            .filter(|parent| *parent != specifier)
+            .and_then(|parent| self.module_state.modules.get(parent))
+            .and_then(|record| record.cjs_module_object);
         if let Err(err) = self.prepare_module_execution(specifier) {
             self.active_cjs_context = previous_cjs_context;
             self.restore_module_execution(snapshot, false);

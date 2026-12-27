@@ -10727,6 +10727,9 @@ impl InterpreterCore {
                                 &mut queued,
                             );
                         }
+                        HostObjectSlots::CommonJsParent { value, .. } => {
+                            Self::queue_object_id_from_value(value, &mut frontier, &mut queued);
+                        }
                         HostObjectSlots::TextDecoder(_)
                         | HostObjectSlots::FetchHeaders(_)
                         | HostObjectSlots::TimerHandle(_)
@@ -14347,6 +14350,84 @@ impl InterpreterCore {
         Ok(())
     }
 
+    /// Node puts the parent accessor on Module.prototype. In particular,
+    /// deleting an own shadow must reveal the same underlying parent again.
+    fn cjs_module_prototype(&mut self) -> Result<ObjectId, InterpreterError> {
+        const KEY: &str = "\0franken-engine/commonjs/module-prototype";
+        if let Some(id) = self.builtin_prototypes.get(KEY) {
+            return Ok(*id);
+        }
+        let prototype = self.alloc_object_with_prototype(None)?;
+        let key = RuntimePropertyKey::from("parent");
+        for (kind, accessor) in [
+            (BuiltinFunctionKind::CommonJsParentGetter, AccessorKind::Get),
+            (BuiltinFunctionKind::CommonJsParentSetter, AccessorKind::Set),
+        ] {
+            self.define_accessor_property(
+                prototype,
+                key.clone(),
+                Value::BuiltinFunction(BuiltinFunction::new_kind(kind)),
+                accessor,
+            )?;
+        }
+        self.set_own_property_attributes(
+            prototype,
+            &key,
+            PropertyAttributes {
+                writable: false,
+                enumerable: false,
+                configurable: false,
+            },
+        )?;
+        self.mutate_builtin_prototypes(|prototypes| {
+            prototypes.insert(KEY.to_string(), prototype);
+        });
+        Ok(prototype)
+    }
+
+    pub(super) fn cjs_parent(&mut self, receiver: &Value) -> Result<Value, InterpreterError> {
+        let Value::Object(id) = receiver else {
+            return Ok(Value::Undefined);
+        };
+        let Some(HostObjectSlots::CommonJsParent { value, label }) = self
+            .heap
+            .get(id.0 as usize)
+            .and_then(HeapObject::host_slots)
+        else {
+            return Ok(Value::Undefined);
+        };
+        let value = value.clone();
+        self.join_into_pending_hostcall_result_label(Some(label.clone()))?;
+        Ok(value)
+    }
+
+    pub(super) fn set_cjs_parent(
+        &mut self,
+        receiver: Option<Value>,
+        args: RegRange,
+    ) -> Result<Value, InterpreterError> {
+        let Some(Value::Object(id)) = receiver else {
+            return Ok(Value::Undefined);
+        };
+        if !matches!(
+            self.heap
+                .get(id.0 as usize)
+                .and_then(HeapObject::host_slots),
+            Some(HostObjectSlots::CommonJsParent { .. })
+        ) {
+            return Ok(Value::Undefined);
+        }
+        let observation =
+            self.begin_property_observation((args.count != 0).then_some(args.start))?;
+        let result = (|| {
+            let value = self.arg_or_undefined(args, 0)?;
+            let label = self.json_parse_context_label()?;
+            self.set_host_slots(id, HostObjectSlots::CommonJsParent { value, label })?;
+            Ok(Value::Undefined)
+        })();
+        self.finish_property_read_observation(observation, result)
+    }
+
     /// Create the shared CommonJS cache carrier without changing lexical
     /// bindings. JSON modules use the same metadata but execute no wrapper.
     pub(super) fn alloc_cjs_module_object(
@@ -14357,7 +14438,8 @@ impl InterpreterCore {
         exports: Value,
     ) -> Result<ObjectId, InterpreterError> {
         self.run_pre_allocation_hook(module, AllocKind::Object, 0)?;
-        let module_object = self.alloc_object_with_prototype(None)?;
+        let prototype = self.cjs_module_prototype()?;
+        let module_object = self.alloc_object_with_prototype(Some(prototype))?;
         self.set_object_property(module_object, "exports".to_string(), exports)?;
         self.check_temporary_memory_budget(
             Self::estimate_string_bytes(self.module_filename_view(module_specifier))
@@ -14373,10 +14455,13 @@ impl InterpreterCore {
             filename_value.clone(),
         )?;
         self.set_object_property(module_object, "path".to_string(), dirname_value.clone())?;
-        let parent_value = parent_module_object
-            .map(Value::Object)
-            .unwrap_or(Value::Null);
-        self.set_object_property(module_object, "parent".to_string(), parent_value)?;
+        self.set_host_slots(
+            module_object,
+            HostObjectSlots::CommonJsParent {
+                value: parent_module_object.map_or(Value::Null, Value::Object),
+                label: Label::Public,
+            },
+        )?;
         self.set_object_property(module_object, "loaded".to_string(), Value::Bool(false))?;
         self.set_cjs_require_property(module_object, module_specifier)?;
         Ok(module_object)

@@ -489,7 +489,7 @@ impl InterpreterCore {
         Ok(())
     }
 
-    fn alloc_protocol_array_with_label(
+    pub(super) fn alloc_protocol_array_with_label(
         &mut self,
         values: &[Value],
         label: &Label,

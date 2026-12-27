@@ -5610,6 +5610,10 @@ impl InterpreterCore {
                     .saturating_add(Self::estimate_execution_seed_value_bytes(&interval.value))
             }
             HostObjectSlots::DisposableStack(stack) => stack.estimated_bytes(),
+            HostObjectSlots::CommonJsParent { value, label } => (std::mem::size_of::<Value>()
+                as u64)
+                .saturating_add(Self::estimate_execution_seed_value_bytes(value))
+                .saturating_add(Self::estimate_label_bytes(label)),
             HostObjectSlots::CallSites(sites) => sites
                 .iter()
                 .map(call_sites::CallSite::estimated_bytes)

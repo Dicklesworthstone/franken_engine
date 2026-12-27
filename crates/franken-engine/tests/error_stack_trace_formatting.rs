@@ -419,7 +419,8 @@ fn imported_function_stack_uses_its_own_program_and_path_bd_9vouw_502() {
     let root = tempfile::tempdir().expect("module fixture");
     let entry = root.path().join("entry.cjs");
     let worker = root.path().join("worker.cjs");
-    let source = "const worker = require('./worker.cjs'); console.log(worker.make());";
+    let source = "const worker = require('./worker.cjs'); console.log(worker.make());\n\
+                  try { require('./missing.cjs'); } catch (e) { console.log(e.stack); }";
     std::fs::write(&entry, source).expect("write entry");
     std::fs::write(
         &worker,
@@ -454,6 +455,14 @@ fn imported_function_stack_uses_its_own_program_and_path_bd_9vouw_502() {
                 entry.display(),
             ),
             "{lane:?}: imported frames must resolve against their own module and preserve suspended entry callers"
+        );
+        let missing = &result.console_output[1].message;
+        assert!(
+            missing.starts_with(&format!(
+                "Error: Cannot find module './missing.cjs'\nRequire stack:\n- {}\n    at ",
+                entry.display()
+            )),
+            "{lane:?}: expected the require stack before JavaScript frames, got {missing}"
         );
     }
 }
@@ -799,12 +808,6 @@ const DIFFERENT: &[Different] = &[
         releases: &[],
         rows: &["createPublicKey =>"],
         why: "The error has no `opensslErrorStack`, `library` and `reason`.",
-    },
-    Different {
-        program: "tags",
-        releases: &[],
-        rows: &["require missing =>"],
-        why: "The error has no `requireStack` (bd-39tdc).",
     },
     Different {
         program: "tags",

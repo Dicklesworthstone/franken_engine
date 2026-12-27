@@ -4669,6 +4669,9 @@ pub enum BuiltinFunctionKind {
     FsClassMember,
     /// The setter of one of the dates of `fs.Stats`.
     FsStatsDateSetter,
+    /// The inherited CommonJS module.parent accessor. Append only.
+    CommonJsParentGetter,
+    CommonJsParentSetter,
 }
 
 /// Annex B B.2.2.2-14: each String HTML method's tag and attribute name.
@@ -6420,6 +6423,8 @@ impl BuiltinFunction {
             }
             // V8's accessors have no name either.
             BuiltinFunctionKind::ErrorStackGetter | BuiltinFunctionKind::ErrorStackSetter => "",
+            BuiltinFunctionKind::CommonJsParentGetter
+            | BuiltinFunctionKind::CommonJsParentSetter => "deprecated",
             BuiltinFunctionKind::CallSiteMethod => call_sites::METHODS
                 .iter()
                 .copied()
@@ -7314,6 +7319,7 @@ impl BuiltinFunction {
             | K::RequireResolvePaths
             | K::NativeWebConstructorSetter
             | K::ErrorStackSetter
+            | K::CommonJsParentSetter
             | K::Test262Done
             | K::ObjectProtoSetter => Some(1),
             K::PromiseCapabilityExecutor | K::RequireResolve => Some(2),
@@ -7349,6 +7355,7 @@ impl BuiltinFunction {
             | K::NativeTimerPromisesGetter
             | K::NativeWebConstructorGetter
             | K::ErrorStackGetter
+            | K::CommonJsParentGetter
             | K::CallSiteMethod
             | K::NodeErrorToString
             | K::ThrowTypeError => Some(0),
@@ -12167,6 +12174,12 @@ enum HostObjectSlots {
     DisposableStack(disposal::Stack),
     /// One in a `CallSite` object, all of an error in the holder of its stack.
     CallSites(Vec<call_sites::CallSite>),
+    /// The loader's parent link. Assigning module.parent changes it, but a
+    /// guest's own shadow property has no effect on a missing-module error.
+    CommonJsParent {
+        value: Value,
+        label: Label,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -13350,7 +13363,8 @@ fn validate_heap_symbol_references(
                 HostObjectSlots::CallableIdentity(identity) => {
                     validate_symbol_value(state, &identity.value)?;
                 }
-                HostObjectSlots::ExoticIdentity(value) => {
+                HostObjectSlots::ExoticIdentity(value)
+                | HostObjectSlots::CommonJsParent { value, .. } => {
                     validate_symbol_value(state, value)?;
                 }
                 HostObjectSlots::TextDecoder(_)

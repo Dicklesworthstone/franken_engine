@@ -488,6 +488,9 @@ impl InterpreterCore {
                         visit_value(value, &mut visit)?;
                     }
                 }
+                HostObjectSlots::CommonJsParent { value, .. } => {
+                    visit_value(value, &mut visit)?;
+                }
                 HostObjectSlots::RegExpStringIterator(rsi) => {
                     visit_value(&rsi.regexp, &mut visit)?;
                 }

@@ -27,14 +27,12 @@ fn persistent_module_root() -> std::path::PathBuf {
         std::process::id()
     ));
     std::fs::create_dir_all(&root).expect("persistent module root");
-    root
+    root.canonicalize().expect("canonical module root")
 }
 
-#[test]
-fn failed_requires_throw_catchable_module_not_found_errors() {
-    let root = persistent_module_root();
+fn check_entry(root: &std::path::Path, source: &str, expected: &[String]) {
     let entry = root.join("app.cjs");
-    std::fs::write(&entry, "const out = [];\nfor (const spec of ['./nope', 'no-such-package-xyz', '../outside/x']) {\n  try {\n    require(spec);\n    out.push('loaded');\n  } catch (e) {\n    out.push(e.code + ' ' + e.message.split('\\n')[0]);\n  }\n}\ntry {\n  module.require('also-missing');\n} catch (e) {\n  out.push(e.code + ' ' + (e instanceof Error));\n}\nconsole.log(out.join(' | '));\n").expect("entry");
+    std::fs::write(&entry, source).expect("entry");
     for lane in [LaneChoice::QuickJs, LaneChoice::V8] {
         let package = ExtensionPackage {
             extension_id: "require-missing".to_string(),
@@ -57,12 +55,121 @@ fn failed_requires_throw_catchable_module_not_found_errors() {
         .into_iter()
         .map(|line| line.message)
         .collect();
-        assert_eq!(
-            lines,
-            [
-                "MODULE_NOT_FOUND Cannot find module './nope' | MODULE_NOT_FOUND Cannot find module 'no-such-package-xyz' | MODULE_NOT_FOUND Cannot find module '../outside/x' | MODULE_NOT_FOUND true"
-            ],
-            "{lane:?}"
-        );
+        assert_eq!(lines, expected, "{lane:?}");
     }
+}
+
+#[test]
+fn failed_requires_throw_catchable_module_not_found_errors() {
+    check_entry(
+        &persistent_module_root(),
+        r#"const out = [];
+for (const spec of ['./nope', 'no-such-package-xyz', '../outside/x']) {
+  try {
+    require(spec);
+    out.push('loaded');
+  } catch (e) {
+    out.push(e.code + ' ' + e.message.split('\n')[0]);
+  }
+}
+try {
+  module.require('also-missing');
+} catch (e) {
+  out.push(e.code + ' ' + (e instanceof Error));
+}
+console.log(out.join(' | '));"#,
+        &["MODULE_NOT_FOUND Cannot find module './nope' | MODULE_NOT_FOUND Cannot find module 'no-such-package-xyz' | MODULE_NOT_FOUND Cannot find module '../outside/x' | MODULE_NOT_FOUND true".into()],
+    );
+}
+
+fn missing(specifier: &str, paths: &[&str]) -> String {
+    format!(
+        "code,requireStack MODULE_NOT_FOUND Cannot find module '{specifier}'\nRequire stack:\n- {} | {}",
+        paths.join("\n- "),
+        paths.join(",")
+    )
+}
+
+// Node 22 and 26 keep the first loader of a cached module even when a
+// different wrapper calls its require after evaluation has finished.
+#[test]
+fn missing_file_and_package_report_the_defining_module_chain() {
+    let root = persistent_module_root();
+    let app = root.join("app.cjs").display().to_string();
+    let mid = root.join("middle.cjs").display().to_string();
+    let leaf = root.join("leaf.cjs").display().to_string();
+    std::fs::write(
+        root.join("middle.cjs"),
+        "module.exports = () => require('./leaf.cjs');",
+    )
+    .expect("middle");
+    std::fs::write(
+        root.join("leaf.cjs"),
+        "module.exports = {load: require, lookup: require.resolve};",
+    )
+    .expect("leaf");
+    check_entry(
+        &root,
+        r#"function probe(load, spec) {
+  try { load(spec); } catch (e) {
+    console.log(Object.keys(e).join(',') + ' ' + e.code + ' ' + e.message + ' | ' + e.requireStack.join(','));
+    e.requireStack.length = 0;
+  }
+}
+probe(require, './missing.cjs');
+probe(spec => module.require(spec), 'missing-pkg-39tdc');
+const late = require('./middle.cjs');
+const leaf = late();
+probe(leaf.load, './missing.cjs');
+probe(require('./leaf.cjs').load, 'missing-pkg-39tdc');
+probe(leaf.lookup, './missing.cjs');
+try { require('node:absent-39tdc'); } catch (e) {
+  console.log(e.code + ' ' + Object.keys(e).join(','));
+}"#,
+        &[
+            missing("./missing.cjs", &[&app]),
+            missing("missing-pkg-39tdc", &[&app]),
+            missing("./missing.cjs", &[&leaf, &mid, &app]),
+            missing("missing-pkg-39tdc", &[&leaf, &mid, &app]),
+            missing("./missing.cjs", &[&leaf, &mid, &app]),
+            "ERR_UNKNOWN_BUILTIN_MODULE code".into(),
+        ],
+    );
+}
+
+#[test]
+fn require_stack_follows_parent_assignment_but_never_a_shadow_property() {
+    let root = persistent_module_root();
+    let leaf = root.join("leaf.cjs").display().to_string();
+    let app = root.join("app.cjs").display().to_string();
+    std::fs::write(
+        root.join("leaf.cjs"),
+        r#"function probe() {
+  try { require('missing-pkg-39tdc'); } catch (e) {
+    console.log(Object.keys(e).join(',') + ' ' + e.code + ' ' + e.message + ' | ' + e.requireStack.join(','));
+  }
+}
+probe();
+module.parent = null;
+probe();
+module.parent = { filename: 'replacement', parent: { filename: 'ignored' } };
+Object.defineProperty(module, 'parent', { get() { throw Error('unexpected parent lookup'); } });
+probe();
+module.filename = 'renamed';
+probe();
+Object.defineProperty(module, 'filename', { get() { throw Error('filename getter'); } });
+try { require('./missing.cjs'); } catch (e) { console.log(e.message); }"#,
+    )
+    .expect("leaf");
+    check_entry(
+        &root,
+        "require('./leaf.cjs');",
+        &[
+            missing("missing-pkg-39tdc", &[&leaf, &app]),
+            missing("missing-pkg-39tdc", &[&leaf]),
+            missing("missing-pkg-39tdc", &[&leaf, "replacement"]),
+            missing("missing-pkg-39tdc", &["renamed", "replacement"]),
+            "filename getter".into(),
+        ],
+    );
 }

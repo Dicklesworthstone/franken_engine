@@ -2126,6 +2126,7 @@ impl InterpreterCore {
                             // of a closure, bound function, or native callable.
                             marker.value(&identity.value);
                         }
+                        HostObjectSlots::CommonJsParent { value, .. } => marker.value(value),
                         HostObjectSlots::ExoticIdentity(value) => {
                             // An ordinary prototype link can be the only root
                             // retaining the runtime state behind this backing.

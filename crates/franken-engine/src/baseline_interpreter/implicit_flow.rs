@@ -794,7 +794,7 @@ fn builtin_use(builtin: &BuiltinFunction) -> BuiltinUse {
         // `stack` keeps the label of the text. The second argument selects
         // the frames.
         K::ErrorCaptureStackTrace => BuiltinUse::Stores(2),
-        K::ErrorStackSetter => BuiltinUse::Stores(0),
+        K::ErrorStackSetter | K::CommonJsParentSetter => BuiltinUse::Stores(0),
         // The first read of a date keeps it on the answer that was asked.
         K::FsStatsDateSetter => BuiltinUse::Stores(0),
         K::FsClassMember if fs_classes::reads_a_date(builtin) => BuiltinUse::Stores(0),
@@ -1055,6 +1055,7 @@ fn builtin_use(builtin: &BuiltinFunction) -> BuiltinUse {
         | K::FsClassMember
         | K::CryptoStreamGetter
         | K::ErrorStackGetter
+        | K::CommonJsParentGetter
         | K::CallSiteMethod
         | K::MathAbs
         | K::MathCeil

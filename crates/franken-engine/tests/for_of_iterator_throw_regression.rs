@@ -115,3 +115,79 @@ fn uncaught_throw_from_iterator_next_still_faults() {
         "uncaught next() throw must still fault; got {s}"
     );
 }
+
+/// A rejection awaited in the body of a loop, or in a default value of a
+/// pattern, closes the iterator and goes on to the caller. The lines are
+/// Node's.
+#[test]
+fn a_rejection_awaited_while_iterating_is_not_lost() {
+    let outcome = HybridRouter::default()
+        .eval(
+            r#"
+const log = [];
+const no = (v) => Promise.reject(v);
+const own = () => ({ left: 3, next() { return { done: this.left-- === 0, value: undefined }; }, return() { log.push('closed'); return {}; }, [Symbol.iterator]() { return this; } });
+const cases = {
+  text: async () => { for (const v of 'ab') { if (await no(1)) return 1; } },
+  list: async () => { for (const v of [1, 2]) { await no(1); } },
+  bytes: async () => { for (const v of new Uint8Array(2)) { await no(1); } },
+  set: async () => { for (const v of new Set([1, 2])) { await no(1); } },
+  map: async () => { for (const [k, v] of new Map([[1, 2]])) { await no(1); } },
+  generator: async () => { for (const v of (function* () { try { yield 1; } finally { log.push('end'); } })()) { await no(1); } },
+  iterator: async () => { for (const v of own()) { await no(1); } },
+  thenable: async () => { for (const v of own()) { await { then(done, failed) { failed(1); } }; } },
+  argument: async () => { for (const v of own()) { Math.max(1, await no(1)); } },
+  returned: async () => { for (const v of own()) { return await no(1); } },
+  caught: async () => { try { for (const v of own()) { await no(1); } } catch (e) { return 'caught ' + e; } },
+  nested: async () => { for (const a of own()) { for (const b of own()) { await no(1); } } },
+  continues: async () => { let n = 0; for (const a of [1, 2, 3]) { try { for (const b of own()) { await no(1); } } catch (e) { n += e; } } return n; },
+  labelled: async () => { outer: for (const a of [1, 2]) { for (const b of own()) { if (a > 1) await no(a); continue outer; } } },
+  after_catch: async () => { try { throw 0; } catch (e) { for (const v of own()) { await no(1); } } },
+  in_finally: async () => { try { return 'body'; } finally { for (const v of own()) { await no(1); } } },
+  default: async () => { const [a, b = await no(1)] = [0]; },
+  default_of_own: async () => { const [a = await no(1)] = own(); },
+  loop_default: async () => { for (const [a = await no(1)] of [[], []]) { log.push('entered'); } },
+  at_once: async () => (await Promise.allSettled([1, 2, 3].map(async (k) => { for (const v of [k]) { if (k === 2) await no(k); await 0; } return k; }))).map((r) => r.status + (r.value ?? r.reason)).join(),
+};
+(async () => {
+  for (const name in cases) {
+    let end;
+    try { end = 'returned ' + await cases[name](); } catch (e) { end = 'threw ' + e; }
+    console.log([name, end, ...log].join(' '));
+    log.length = 0;
+  }
+})();
+"#,
+        )
+        .expect("every rejection is handled");
+    let lines: Vec<&str> = outcome
+        .console_output
+        .iter()
+        .map(|entry| entry.message.as_str())
+        .collect();
+    assert_eq!(
+        lines,
+        [
+            "text threw 1",
+            "list threw 1",
+            "bytes threw 1",
+            "set threw 1",
+            "map threw 1",
+            "generator threw 1 end",
+            "iterator threw 1 closed",
+            "thenable threw 1 closed",
+            "argument threw 1 closed",
+            "returned threw 1 closed",
+            "caught returned caught 1 closed",
+            "nested threw 1 closed closed",
+            "continues returned 3 closed closed closed",
+            "labelled threw 2 closed closed",
+            "after_catch threw 1 closed",
+            "in_finally threw 1 closed",
+            "default threw 1",
+            "default_of_own threw 1 closed",
+            "loop_default threw 1",
+            "at_once returned fulfilled1,rejected2,fulfilled3",
+        ]
+    );
+}

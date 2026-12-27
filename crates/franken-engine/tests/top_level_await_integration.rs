@@ -192,6 +192,22 @@ fn pending_tla_rejection_enters_module_catch() {
 }
 
 #[test]
+fn rejection_awaited_while_iterating_enters_module_catch() {
+    let source = r#"
+        try {
+          for (const x of ['a', 'b']) { console.log(x); await Promise.reject(1); }
+          console.log('wrong');
+        } catch (error) { console.log('loop:' + error); }
+        try {
+          const [x = await Promise.reject(2)] = [];
+          console.log('wrong');
+        } catch (error) { console.log('pattern:' + error); }
+    "#;
+
+    assert_eq!(eval_console(source), "a\nloop:1\npattern:2");
+}
+
+#[test]
 fn pending_tla_reaction_preserves_fifo_microtask_order() {
     let source = r#"
         const { once, EventEmitter } = require('node:events');
@@ -448,14 +464,17 @@ fn tla_await_in_function_still_requires_async() {
         }
     "#;
     // The parser reports `await` in a non-async function as an early error
-    // even though top-level await is allowed (a694fba6d); the function body
-    // is on line 4.
+    // even though top-level await is allowed (a694fba6d). The source starts
+    // with an empty line, so the function body is on line 5.
     let error = parse(source, ParseGoal::Module)
         .expect_err("await in a non-async function is an early error");
     assert_eq!(error.code, ParseErrorCode::AwaitOutsideAsync, "{error:?}");
     assert_eq!(
-        error.span.as_ref().map(|span| span.start_line),
-        Some(4),
+        error
+            .span
+            .as_ref()
+            .map(|span| (span.start_line, span.start_column)),
+        Some((5, 20)),
         "{error:?}"
     );
     assert!(

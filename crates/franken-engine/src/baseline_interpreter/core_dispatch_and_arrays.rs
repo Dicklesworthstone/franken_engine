@@ -8056,7 +8056,13 @@ impl InterpreterCore {
             }
             Err(reason) => {
                 let error_value = self.js_value_to_value(&reason);
-                let _ = self.raise_await_rejection_with_label(error_value, settlement_label)?;
+                let owner =
+                    Arc::clone(&self.async_functions[async_function_id as usize].owner_module);
+                let _ = self.raise_await_rejection_with_label(
+                    Some(owner.as_ref()),
+                    error_value,
+                    settlement_label,
+                )?;
             }
         }
 
@@ -8381,9 +8387,12 @@ impl InterpreterCore {
                 )
             };
             let module = owned_module.as_deref().or(fallback_module);
-            if let Err(error) =
-                self.resume_top_level_after_await(resumption_context, settled, label.clone())
-            {
+            if let Err(error) = self.resume_top_level_after_await(
+                module,
+                resumption_context,
+                settled,
+                label.clone(),
+            ) {
                 if self.entry_module_specifier.as_deref() == Some(specifier.as_str()) {
                     self.record_resumed_entry_outcome(Err(error))?;
                 } else {
@@ -8437,7 +8446,12 @@ impl InterpreterCore {
         // caller. This includes retaining/rejecting an exception and parking
         // an activation that suspended again.
         let resumed = (|| -> Result<Option<ModuleExecutionSnapshot>, InterpreterError> {
-            match self.resume_top_level_after_await(resumption_context, settled, label.clone()) {
+            match self.resume_top_level_after_await(
+                Some(owner_module.as_ref()),
+                resumption_context,
+                settled,
+                label.clone(),
+            ) {
                 Err(error) => {
                     self.settle_imported_module_evaluation(&specifier, Err(error), label.clone())?;
                 }
@@ -8474,6 +8488,7 @@ impl InterpreterCore {
 
     pub(super) fn resume_top_level_after_await(
         &mut self,
+        module: Option<&Ir3Module>,
         resumption_context: TopLevelAwaitResumptionContext,
         settled: Result<crate::object_model::JsValue, crate::object_model::JsValue>,
         label: Label,
@@ -8489,7 +8504,7 @@ impl InterpreterCore {
             }
             (ModuleAwaitContinuation::AwaitValue { .. }, Err(reason)) => {
                 let error_value = self.js_value_to_value(&reason);
-                let _ = self.raise_await_rejection_with_label(error_value, label)?;
+                let _ = self.raise_await_rejection_with_label(module, error_value, label)?;
             }
             (ModuleAwaitContinuation::Dependency, Ok(_)) => {}
             (ModuleAwaitContinuation::Dependency, Err(reason)) => {
@@ -8635,8 +8650,12 @@ impl InterpreterCore {
         }
     }
 
+    /// Throw what an awaited promise was rejected with, in code of `module`.
+    /// The handler may be the clean-up of a loop or pattern, which has to go on
+    /// with the exception afterwards. Only the program tells that.
     pub(super) fn raise_await_rejection_with_label(
         &mut self,
+        module: Option<&Ir3Module>,
         error_value: Value,
         label: Label,
     ) -> Result<bool, InterpreterError> {
@@ -8644,7 +8663,7 @@ impl InterpreterCore {
         self.suspend_current_abrupt_completion()?;
         self.replace_pending_abrupt_slots(Some((error_value.clone(), label.clone())), None)?;
         if let Some(frame) = self.pop_exception_target_frame()? {
-            self.select_exception_target(None, frame);
+            self.select_exception_target(module, frame);
             Ok(false)
         } else if self.reject_nearest_async_boundary(error_value.clone(), label)? {
             Ok(true)

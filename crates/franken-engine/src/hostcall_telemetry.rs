@@ -28,6 +28,7 @@
 
 use std::collections::BTreeMap;
 use std::fmt;
+use std::sync::OnceLock;
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -35,6 +36,7 @@ use sha2::{Digest, Sha256};
 use crate::capability::RuntimeCapability;
 use crate::deterministic_serde::CanonicalSink;
 use crate::hash_tiers::ContentHash;
+use crate::ifc_artifacts::Label;
 use crate::security_epoch::SecurityEpoch;
 
 // ---------------------------------------------------------------------------
@@ -284,6 +286,52 @@ struct HostcallTelemetryRecordHashFields<'a> {
 }
 
 impl HostcallTelemetryRecord {
+    /// The record of `input`, with its content hash.
+    fn sealed(record_id: u64, timestamp_ns: u64, epoch: SecurityEpoch, input: RecordInput) -> Self {
+        let RecordInput {
+            extension_id,
+            hostcall_type,
+            capability_used,
+            arguments_hash,
+            result_status,
+            duration_ns,
+            resource_delta,
+            flow_label,
+            decision_id,
+        } = input;
+
+        let content_hash = Self::content_hash_for_fields(HostcallTelemetryRecordHashFields {
+            record_id,
+            timestamp_ns,
+            extension_id: &extension_id,
+            hostcall_type,
+            capability_used: &capability_used,
+            arguments_hash: &arguments_hash,
+            result_status: &result_status,
+            duration_ns,
+            resource_delta,
+            flow_label: &flow_label,
+            decision_id: decision_id.as_deref(),
+            epoch,
+        });
+
+        Self {
+            record_id,
+            timestamp_ns,
+            extension_id,
+            hostcall_type,
+            capability_used,
+            arguments_hash,
+            result_status,
+            duration_ns,
+            resource_delta,
+            flow_label,
+            decision_id,
+            epoch,
+            content_hash,
+        }
+    }
+
     fn hash_fields(&self) -> HostcallTelemetryRecordHashFields<'_> {
         HostcallTelemetryRecordHashFields {
             record_id: self.record_id,
@@ -524,7 +572,22 @@ impl TelemetryDropCounts {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(from = "StoredRecorder", into = "StoredRecorder")]
 pub struct TelemetryRecorder {
+    config: RecorderConfig,
+    log: RecordLog,
+    next_record_id: u64,
+    last_timestamp_ns: u64,
+    snapshots: Vec<TelemetrySnapshot>,
+    current_epoch: SecurityEpoch,
+    /// Observable counts of records the recorder dropped instead of
+    /// appending.
+    dropped: TelemetryDropCounts,
+}
+
+/// The stored form of a [`TelemetryRecorder`].
+#[derive(Serialize, Deserialize)]
+struct StoredRecorder {
     config: RecorderConfig,
     records: Vec<HostcallTelemetryRecord>,
     next_record_id: u64,
@@ -532,11 +595,223 @@ pub struct TelemetryRecorder {
     rolling_hash: ContentHash,
     snapshots: Vec<TelemetrySnapshot>,
     current_epoch: SecurityEpoch,
-    /// Observable counts of records the recorder dropped instead of
-    /// appending. `#[serde(default)]` so recorders persisted before this
-    /// field existed deserialize cleanly (bd-z8w7k).
+    /// `#[serde(default)]` so recorders persisted before this field existed
+    /// deserialize cleanly (bd-z8w7k).
     #[serde(default)]
     dropped: TelemetryDropCounts,
+}
+
+impl From<StoredRecorder> for TelemetryRecorder {
+    fn from(stored: StoredRecorder) -> Self {
+        Self {
+            log: RecordLog::new(
+                SealedRecords {
+                    records: stored.records,
+                    rolling_hash: stored.rolling_hash,
+                },
+                stored.config.enable_rolling_hash,
+            ),
+            config: stored.config,
+            next_record_id: stored.next_record_id,
+            last_timestamp_ns: stored.last_timestamp_ns,
+            snapshots: stored.snapshots,
+            current_epoch: stored.current_epoch,
+            dropped: stored.dropped,
+        }
+    }
+}
+
+impl From<TelemetryRecorder> for StoredRecorder {
+    fn from(mut recorder: TelemetryRecorder) -> Self {
+        let SealedRecords {
+            records,
+            rolling_hash,
+        } = std::mem::take(recorder.log.settle());
+        Self {
+            config: recorder.config,
+            records,
+            next_record_id: recorder.next_record_id,
+            last_timestamp_ns: recorder.last_timestamp_ns,
+            rolling_hash,
+            snapshots: recorder.snapshots,
+            current_epoch: recorder.current_epoch,
+            dropped: recorder.dropped,
+        }
+    }
+}
+
+/// A completed hostcall of the interpreter, for
+/// [`TelemetryRecorder::record_live`].
+pub(crate) struct LiveHostcall<'a> {
+    pub(crate) extension_id: &'a str,
+    pub(crate) hostcall_type: HostcallType,
+    pub(crate) capability_used: RuntimeCapability,
+    pub(crate) arguments_hash: ContentHash,
+    pub(crate) result_status: HostcallResult,
+    /// The arguments joined with the active context. Clearance is the
+    /// engine's baseline "internal" (bd-f1w0r).
+    pub(crate) label: &'a Label,
+}
+
+/// Records with their hashes, and the rolling hash over them.
+#[derive(Debug, Clone, Default)]
+struct SealedRecords {
+    records: Vec<HostcallTelemetryRecord>,
+    rolling_hash: ContentHash,
+}
+
+impl SealedRecords {
+    fn push(&mut self, record: HostcallTelemetryRecord, enable_rolling_hash: bool) {
+        if enable_rolling_hash {
+            self.rolling_hash = ContentHash::compute_parts([
+                self.rolling_hash.as_bytes().as_slice(),
+                record.content_hash.as_bytes().as_slice(),
+            ]);
+        }
+        self.records.push(record);
+    }
+}
+
+/// Who made a live call, and under which label. Consecutive calls share it.
+#[derive(Debug, Clone)]
+struct LiveSource {
+    extension_id: String,
+    label: Label,
+}
+
+/// A live call that nobody has read. Everything a record holds follows from
+/// it, so the record and its hashes can wait for a reader.
+#[derive(Debug, Clone)]
+struct PendingRecord {
+    record_id: u64,
+    timestamp_ns: u64,
+    epoch: SecurityEpoch,
+    arguments_hash: ContentHash,
+    result_status: HostcallResult,
+    hostcall_type: HostcallType,
+    capability_used: RuntimeCapability,
+    source: u32,
+}
+
+/// The retained records. A program makes thousands of built-in calls, and an
+/// ordinary run never reads their telemetry: building and hashing a record at
+/// each call was up to 10 ms of a run.
+#[derive(Debug, Clone)]
+struct RecordLog {
+    sealed: SealedRecords,
+    /// Calls since `sealed`, in order.
+    pending: Vec<PendingRecord>,
+    sources: Vec<LiveSource>,
+    /// `sealed` and `pending` together, once somebody has read them.
+    read: OnceLock<SealedRecords>,
+    enable_rolling_hash: bool,
+}
+
+impl RecordLog {
+    fn new(sealed: SealedRecords, enable_rolling_hash: bool) -> Self {
+        Self {
+            sealed,
+            pending: Vec::new(),
+            sources: Vec::new(),
+            read: OnceLock::new(),
+            enable_rolling_hash,
+        }
+    }
+
+    fn len(&self) -> usize {
+        self.sealed.records.len() + self.pending.len()
+    }
+
+    fn seal_pending(&self, sealed: &mut SealedRecords) {
+        sealed.records.reserve(self.pending.len());
+        for call in &self.pending {
+            let source = &self.sources[call.source as usize];
+            let record = HostcallTelemetryRecord::sealed(
+                call.record_id,
+                call.timestamp_ns,
+                call.epoch,
+                RecordInput {
+                    extension_id: source.extension_id.clone(),
+                    hostcall_type: call.hostcall_type,
+                    capability_used: call.capability_used,
+                    arguments_hash: call.arguments_hash,
+                    result_status: call.result_status.clone(),
+                    // The timestamp counts instructions, not wall-clock time,
+                    // so that every replay gives the same records. A duration
+                    // would not.
+                    duration_ns: 0,
+                    resource_delta: ResourceDelta::default(),
+                    flow_label: FlowLabel::new(source.label.to_string(), "internal"),
+                    decision_id: None,
+                },
+            );
+            sealed.push(record, self.enable_rolling_hash);
+        }
+    }
+
+    fn read(&self) -> &SealedRecords {
+        if self.pending.is_empty() {
+            return &self.sealed;
+        }
+        self.read.get_or_init(|| {
+            let mut all = self.sealed.clone();
+            self.seal_pending(&mut all);
+            all
+        })
+    }
+
+    /// Move the pending calls to the sealed records.
+    fn settle(&mut self) -> &mut SealedRecords {
+        if !self.pending.is_empty() {
+            self.sealed = match self.read.take() {
+                Some(read) => read,
+                None => {
+                    let mut all = std::mem::take(&mut self.sealed);
+                    self.seal_pending(&mut all);
+                    all
+                }
+            };
+            self.pending.clear();
+            self.sources.clear();
+        }
+        &mut self.sealed
+    }
+
+    fn push_live(
+        &mut self,
+        record_id: u64,
+        timestamp_ns: u64,
+        epoch: SecurityEpoch,
+        call: LiveHostcall<'_>,
+    ) {
+        if self.read.get().is_some() {
+            self.settle();
+        }
+        let recent = self.sources.len().saturating_sub(8);
+        let known = self.sources[recent..].iter().rposition(|source| {
+            source.label == *call.label && source.extension_id == call.extension_id
+        });
+        let source = match known {
+            Some(at) => recent + at,
+            None => {
+                self.sources.push(LiveSource {
+                    extension_id: call.extension_id.to_owned(),
+                    label: call.label.clone(),
+                });
+                self.sources.len() - 1
+            }
+        };
+        self.pending.push(PendingRecord {
+            record_id,
+            timestamp_ns,
+            epoch,
+            arguments_hash: call.arguments_hash,
+            result_status: call.result_status,
+            hostcall_type: call.hostcall_type,
+            capability_used: call.capability_used,
+            source: u32::try_from(source).expect("one source per retained record at most"),
+        });
+    }
 }
 
 impl TelemetryRecorder {
@@ -544,11 +819,16 @@ impl TelemetryRecorder {
     pub fn new(config: RecorderConfig) -> Self {
         Self {
             current_epoch: config.epoch,
+            log: RecordLog::new(
+                SealedRecords {
+                    records: Vec::new(),
+                    rolling_hash: ContentHash::compute(TELEMETRY_SCHEMA_DEF),
+                },
+                config.enable_rolling_hash,
+            ),
             config,
-            records: Vec::new(),
             next_record_id: 0,
             last_timestamp_ns: 0,
-            rolling_hash: ContentHash::compute(TELEMETRY_SCHEMA_DEF),
             snapshots: Vec::new(),
             dropped: TelemetryDropCounts::default(),
         }
@@ -559,10 +839,33 @@ impl TelemetryRecorder {
     /// Assigns `record_id`, validates monotonicity, and appends to log.
     /// Returns the assigned `record_id` on success.
     pub fn record(&mut self, timestamp_ns: u64, input: RecordInput) -> Result<u64, TelemetryError> {
+        let record_id = self.admit(timestamp_ns, &input.extension_id)?;
+        let record =
+            HostcallTelemetryRecord::sealed(record_id, timestamp_ns, self.current_epoch, input);
+        let enable_rolling_hash = self.config.enable_rolling_hash;
+        self.log.settle().push(record, enable_rolling_hash);
+        Ok(record_id)
+    }
+
+    /// [`Self::record`] for the interpreter: the same checks and the same
+    /// record, which is built when somebody reads it.
+    pub(crate) fn record_live(
+        &mut self,
+        timestamp_ns: u64,
+        call: LiveHostcall<'_>,
+    ) -> Result<u64, TelemetryError> {
+        let record_id = self.admit(timestamp_ns, call.extension_id)?;
+        self.log
+            .push_live(record_id, timestamp_ns, self.current_epoch, call);
+        Ok(record_id)
+    }
+
+    /// The id of a new record, or the refusal, which is counted.
+    fn admit(&mut self, timestamp_ns: u64, extension_id: &str) -> Result<u64, TelemetryError> {
         // Validate extension ID. Count the drop before returning so the
         // refusal is observable even though the hostcall caller ignores the
         // `Result` (bd-z8w7k).
-        if input.extension_id.is_empty() {
+        if extension_id.is_empty() {
             self.dropped.empty_extension_id = self.dropped.empty_extension_id.saturating_add(1);
             return Err(TelemetryError::EmptyExtensionId);
         }
@@ -581,7 +884,7 @@ impl TelemetryRecorder {
         // Backpressure check. A full channel must not silently swallow the
         // overflow record — count it so a channel-flooding extension cannot
         // hide its attack hostcall in the dropped tail (bd-z8w7k).
-        if self.records.len() >= self.config.channel_capacity {
+        if self.log.len() >= self.config.channel_capacity {
             self.dropped.channel_full = self.dropped.channel_full.saturating_add(1);
             return Err(TelemetryError::ChannelFull);
         }
@@ -589,60 +892,6 @@ impl TelemetryRecorder {
         let record_id = self.next_record_id;
         self.next_record_id = self.next_record_id.saturating_add(1);
         self.last_timestamp_ns = timestamp_ns;
-
-        let RecordInput {
-            extension_id,
-            hostcall_type,
-            capability_used,
-            arguments_hash,
-            result_status,
-            duration_ns,
-            resource_delta,
-            flow_label,
-            decision_id,
-        } = input;
-
-        let content_hash =
-            HostcallTelemetryRecord::content_hash_for_fields(HostcallTelemetryRecordHashFields {
-                record_id,
-                timestamp_ns,
-                extension_id: &extension_id,
-                hostcall_type,
-                capability_used: &capability_used,
-                arguments_hash: &arguments_hash,
-                result_status: &result_status,
-                duration_ns,
-                resource_delta,
-                flow_label: &flow_label,
-                decision_id: decision_id.as_deref(),
-                epoch: self.current_epoch,
-            });
-
-        let record = HostcallTelemetryRecord {
-            record_id,
-            timestamp_ns,
-            extension_id,
-            hostcall_type,
-            capability_used,
-            arguments_hash,
-            result_status,
-            duration_ns,
-            resource_delta,
-            flow_label,
-            decision_id,
-            epoch: self.current_epoch,
-            content_hash,
-        };
-
-        // Update rolling hash.
-        if self.config.enable_rolling_hash {
-            self.rolling_hash = ContentHash::compute_parts([
-                self.rolling_hash.as_bytes().as_slice(),
-                record.content_hash.as_bytes().as_slice(),
-            ]);
-        }
-
-        self.records.push(record);
         Ok(record_id)
     }
 
@@ -654,8 +903,11 @@ impl TelemetryRecorder {
             } else {
                 None
             },
-            record_count: self.records.len() as u64,
-            rolling_hash: rolling_hash_with_drop_counts(self.rolling_hash, self.dropped),
+            record_count: self.log.len() as u64,
+            rolling_hash: rolling_hash_with_drop_counts(
+                self.log.settle().rolling_hash,
+                self.dropped,
+            ),
             epoch: self.current_epoch,
             drop_counts: self.dropped,
         };
@@ -670,19 +922,17 @@ impl TelemetryRecorder {
 
     /// Number of recorded events.
     pub fn len(&self) -> usize {
-        self.records.len()
+        self.log.len()
     }
 
     /// Whether the recorder has no events.
     pub fn is_empty(&self) -> bool {
-        self.records.is_empty()
+        self.log.len() == 0
     }
 
     /// Remaining capacity before backpressure.
     pub fn remaining_capacity(&self) -> usize {
-        self.config
-            .channel_capacity
-            .saturating_sub(self.records.len())
+        self.config.channel_capacity.saturating_sub(self.log.len())
     }
 
     /// While the channel is full, count the refusal [`Self::record`] would
@@ -694,7 +944,7 @@ impl TelemetryRecorder {
     /// channel has room. Callers never pass an empty extension id, which
     /// `record` would count first.
     pub fn refuse_while_full(&mut self, timestamp_ns: u64) -> bool {
-        if self.records.len() < self.config.channel_capacity {
+        if self.log.len() < self.config.channel_capacity {
             return false;
         }
         if timestamp_ns < self.last_timestamp_ns {
@@ -708,7 +958,7 @@ impl TelemetryRecorder {
 
     /// Access all recorded events.
     pub fn records(&self) -> &[HostcallTelemetryRecord] {
-        &self.records
+        &self.log.read().records
     }
 
     /// Per-reason counts of telemetry records this recorder has dropped.
@@ -740,12 +990,12 @@ impl TelemetryRecorder {
 
     /// Get a record by its ID.
     pub fn get(&self, record_id: u64) -> Option<&HostcallTelemetryRecord> {
-        self.records.iter().find(|r| r.record_id == record_id)
+        self.records().iter().find(|r| r.record_id == record_id)
     }
 
     /// Current rolling hash.
     pub fn rolling_hash(&self) -> &ContentHash {
-        &self.rolling_hash
+        &self.log.read().rolling_hash
     }
 
     /// All snapshots taken.
@@ -762,7 +1012,7 @@ impl TelemetryRecorder {
     /// security-relevant tail (bd-0332s).
     pub fn content_hash(&self) -> ContentHash {
         let mut buf = Vec::new();
-        let mut sorted: Vec<_> = self.records.iter().collect();
+        let mut sorted: Vec<_> = self.records().iter().collect();
         sorted.sort_by_key(|r| r.record_id);
         for record in &sorted {
             buf.extend_from_slice(&record.record_id.to_le_bytes());
@@ -777,7 +1027,7 @@ impl TelemetryRecorder {
     /// Verify all records' integrity.
     pub fn verify_all_integrity(&self) -> Vec<u64> {
         let mut tampered = Vec::new();
-        for record in &self.records {
+        for record in self.records() {
             if !record.verify_integrity() {
                 tampered.push(record.record_id);
             }
@@ -984,6 +1234,110 @@ mod tests {
 
     fn default_flow_label() -> FlowLabel {
         FlowLabel::new("public", "public")
+    }
+
+    /// One live call, and the input that `record` takes for the same call.
+    fn live_and_input(step: u64) -> (LiveHostcall<'static>, RecordInput) {
+        static LABELS: [Label; 3] = [Label::Public, Label::Internal, Label::Secret];
+        let label = &LABELS[(step / 2 % 3) as usize];
+        let extension_id = if step.is_multiple_of(5) {
+            "ext-b"
+        } else {
+            "ext-a"
+        };
+        let arguments_hash = ContentHash::compute(&step.to_le_bytes());
+        let result_status = match step % 4 {
+            3 => HostcallResult::Error { code: 7 },
+            _ => HostcallResult::Success,
+        };
+        let call = LiveHostcall {
+            extension_id,
+            hostcall_type: HostcallType::Builtin,
+            capability_used: RuntimeCapability::VmDispatch,
+            arguments_hash,
+            result_status: result_status.clone(),
+            label,
+        };
+        let input = RecordInput {
+            extension_id: extension_id.to_string(),
+            hostcall_type: HostcallType::Builtin,
+            capability_used: RuntimeCapability::VmDispatch,
+            arguments_hash,
+            result_status,
+            duration_ns: 0,
+            resource_delta: ResourceDelta::default(),
+            flow_label: FlowLabel::new(label.to_string(), "internal"),
+            decision_id: None,
+        };
+        (call, input)
+    }
+
+    /// A live call's record is built when it is read. Whatever happens in
+    /// between, it is the record that `record` would have stored.
+    #[test]
+    fn live_calls_read_as_the_records_of_the_same_inputs() {
+        for enable_rolling_hash in [true, false] {
+            let config = RecorderConfig {
+                channel_capacity: 40,
+                enable_rolling_hash,
+                ..RecorderConfig::default()
+            };
+            // Bits of `pattern` choose what follows each call: a read, a
+            // snapshot, an ordinary record, a stored copy, a new epoch.
+            for pattern in 0..32_u32 {
+                let mut live = TelemetryRecorder::new(config.clone());
+                let mut eager = TelemetryRecorder::new(config.clone());
+                for step in 0..48_u64 {
+                    // Step 20 goes back in time, and 40 fills the channel.
+                    let at = if step == 20 { 1 } else { step * 3 };
+                    let (call, input) = live_and_input(step);
+                    assert_eq!(live.record_live(at, call), eager.record(at, input));
+                    assert_eq!(live.len(), eager.len());
+                    if pattern & 1 != 0 && step % 7 == 0 {
+                        assert_eq!(live.records(), eager.records());
+                        assert_eq!(live.rolling_hash(), eager.rolling_hash());
+                    }
+                    if pattern & 2 != 0 && step % 11 == 0 {
+                        assert_eq!(live.snapshot(), eager.snapshot());
+                    }
+                    if pattern & 4 != 0 && step % 5 == 0 {
+                        let (_, input) = live_and_input(step + 100);
+                        assert_eq!(live.record(at, input.clone()), eager.record(at, input));
+                    }
+                    if pattern & 8 != 0 && step % 13 == 0 {
+                        let stored = serde_json::to_string(&live).unwrap();
+                        assert_eq!(stored, serde_json::to_string(&eager).unwrap());
+                        live = serde_json::from_str(&stored).unwrap();
+                    }
+                    if pattern & 16 != 0 && step == 17 {
+                        live.set_epoch(SecurityEpoch::from_raw(3));
+                        eager.set_epoch(SecurityEpoch::from_raw(3));
+                    }
+                }
+                assert_eq!(live.clone().records(), eager.records());
+                assert_eq!(live.records(), eager.records());
+                assert_eq!(live.rolling_hash(), eager.rolling_hash());
+                assert_eq!(live.content_hash(), eager.content_hash());
+                assert_eq!(live.drop_counts(), eager.drop_counts());
+                assert_eq!(live.snapshots(), eager.snapshots());
+                assert_eq!(live.get(5), eager.get(5));
+                assert_eq!(live.verify_all_integrity(), Vec::<u64>::new());
+                assert!(live.has_dropped_records());
+            }
+        }
+    }
+
+    #[test]
+    fn a_live_call_without_an_extension_id_is_refused_and_counted() {
+        let mut recorder = TelemetryRecorder::new(RecorderConfig::default());
+        let (mut call, _) = live_and_input(1);
+        call.extension_id = "";
+        assert_eq!(
+            recorder.record_live(1, call),
+            Err(TelemetryError::EmptyExtensionId)
+        );
+        assert_eq!(recorder.drop_counts().empty_extension_id, 1);
+        assert!(recorder.is_empty());
     }
 
     fn test_input(ext_id: &str, htype: HostcallType) -> RecordInput {

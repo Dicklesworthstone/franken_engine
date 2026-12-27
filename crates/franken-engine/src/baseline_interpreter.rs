@@ -193,8 +193,8 @@ use crate::hostcall_effects_migration::{
     create_network_host_io_request, create_process_spawn_effect, create_random_read_effect,
 };
 use crate::hostcall_telemetry::{
-    FlowLabel, HostcallResult as TelemetryHostcallResult, HostcallType as TelemetryHostcallType,
-    RecordInput, RecorderConfig, ResourceDelta, TelemetryRecorder,
+    HostcallResult as TelemetryHostcallResult, HostcallType as TelemetryHostcallType, LiveHostcall,
+    RecorderConfig, TelemetryRecorder,
 };
 use crate::ifc_artifacts::Label;
 use crate::import_attributes::ImportAttributes;

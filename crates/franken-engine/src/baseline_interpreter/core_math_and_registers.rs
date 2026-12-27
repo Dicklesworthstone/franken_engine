@@ -16583,9 +16583,9 @@ impl InterpreterCore {
         args_label: Label,
     ) {
         let extension_id = if self.trace_id.is_empty() {
-            "anonymous-execution".to_string()
+            "anonymous-execution"
         } else {
-            self.trace_id.clone()
+            self.trace_id.as_str()
         };
         let capability_used = RuntimeCapability::from_tag_str(cap)
             // Internal-only tags (`promise:*`, `ifc.check_flow`) have no real
@@ -16594,25 +16594,18 @@ impl InterpreterCore {
             // field stays meaningful instead of being silently dropped.
             .unwrap_or(RuntimeCapability::VmDispatch);
         // bd-f1w0r: the label joins the arguments and active execution
-        // context. Clearance remains the engine's baseline "internal".
-        let input = RecordInput {
+        // context.
+        let call = LiveHostcall {
             extension_id,
             hostcall_type: TelemetryHostcallType::from_capability_tag(cap),
             capability_used,
             arguments_hash,
             result_status,
-            // The deterministic timestamp source is the interpreter's
-            // instruction counter (not wall-clock), so wall-time duration is
-            // intentionally zero — every replay produces byte-identical
-            // records.
-            duration_ns: 0,
-            resource_delta: ResourceDelta::default(),
-            flow_label: FlowLabel::new(args_label.to_string(), "internal"),
-            decision_id: None,
+            label: &args_label,
         };
         // Recorder errors are intentionally swallowed: telemetry must never
         // block JS execution. The recorder is observability, not enforcement.
-        let _ = self.telemetry_recorder.record(timestamp_ns, input);
+        let _ = self.telemetry_recorder.record_live(timestamp_ns, call);
     }
 
     /// Hash the argument register values that an in-flight hostcall is about to

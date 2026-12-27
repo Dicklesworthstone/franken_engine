@@ -377,6 +377,14 @@
       });
     };
   }
+  // Node 22 knows `throwIfNoEntry` for the synchronous calls only, so the
+  // engine gets it under another name here.
+  function asStatPromise(method) {
+    return asPromise(function (path, options) {
+      return method(path, options === undefined ? undefined
+        : { bigint: options.bigint, deferredThrowIfNoEntry: options.throwIfNoEntry });
+    });
+  }
   function argumentError(name) {
     var error = new TypeError('Invalid ' + name + ' argument');
     error.code = 'ERR_INVALID_ARG_TYPE';
@@ -1439,7 +1447,7 @@
     constants: constants,
     open: open,
     mkdir: asPromise(mkdirSync), readdir: asPromise(readdirSync),
-    stat: asPromise(statSync), lstat: asPromise(lstatSync),
+    stat: asStatPromise(statSync), lstat: asStatPromise(lstatSync),
     unlink: asPromise(unlinkSync), rmdir: asPromise(rmdirSync), rm: asPromise(rmSync),
     rename: asPromise(renameSync), copyFile: asPromise(copyFileSync),
     access: asPromise(accessSync), chmod: asPromise(chmodSync), utimes: asPromise(utimesSync),

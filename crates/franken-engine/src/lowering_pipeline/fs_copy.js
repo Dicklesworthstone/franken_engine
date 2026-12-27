@@ -140,7 +140,27 @@
     }
     throw limit();
   }
-  function metadata(source, config) { return config.dereference ? stat(source) : lstat(source); }
+  function metadata(source, config, name) {
+    const ask = config.dereference ? stat : lstat;
+    try { return ask(source); }
+    catch (failure) {
+      if (name !== source) rename(failure, source, name);
+      throw failure;
+    }
+  }
+  // An error names the file as the caller did. The host is not asked again with
+  // that name: it ends the run for one that has `..` in it.
+  function rename(failure, source, name) {
+    if (failure === null || typeof failure !== 'object' || failure.path !== source) return;
+    const message = failure.message, stack = failure.stack, head = 'Error: ' + message;
+    const kept = message.length - source.length - 1;
+    if (kept <= 0 || apply(slice, message, [kept]) !== source + "'") return;
+    failure.path = name;
+    failure.message = apply(slice, message, [0, kept]) + name + "'";
+    if (typeof stack === 'string' && apply(startsWith, stack, [head])) {
+      failure.stack = 'Error: ' + failure.message + apply(slice, stack, [head.length]);
+    }
+  }
   function kind(info) {
     if (info.isDirectory()) return 'directory';
     if (info.isFile()) return 'file';
@@ -223,7 +243,7 @@
       // Never retain metadata across a user callback/await. A filter may
       // reenter the copier or change either filesystem tree before accepting.
       if (!(yield { source: sourceName, destination: destinationName })) return;
-      const info = metadata(src, config);
+      const info = metadata(src, config, sourceName);
       const target = inspect(dst);
       const type = kind(info);
       const origin = validatePair(src, dst, info, target, type);

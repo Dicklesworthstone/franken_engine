@@ -4741,6 +4741,26 @@ impl InterpreterCore {
                 code: Some(code),
                 ..
             }) => {
+                // Without `throwIfNoEntry` a missing file is an answer. The
+                // deferred `stat` knows the setting since Node 24.
+                let is_off = |setting| {
+                    second_arg_value
+                        .as_ref()
+                        .and_then(|options| self.fs_object_property(options, setting))
+                        == Some(Value::Bool(false))
+                };
+                let is_answer = match (operation, code.as_str()) {
+                    (FsOperation::Stat, "ENOENT" | "ENOTDIR") => {
+                        is_off("throwIfNoEntry")
+                            || self.config.node_builtins.major() >= 24
+                                && is_off("deferredThrowIfNoEntry")
+                    }
+                    (FsOperation::Lstat, "ENOENT") => is_off("throwIfNoEntry"),
+                    _ => false,
+                };
+                if is_answer {
+                    return Ok(Value::Undefined);
+                }
                 let error = match fs_error::FailedFsCall::describe(
                     operation,
                     &code,
@@ -4899,13 +4919,15 @@ impl InterpreterCore {
                 }
                 _ => Value::Undefined,
             },
-            FsOperation::Fstat => match result.downcast::<FsMetaResult>() {
-                Ok(FsMetaResult::Metadata(metadata)) => self.fs_metadata_value(
-                    metadata,
-                    self.fs_option_is_true(second_arg_value.as_ref(), "bigint"),
-                )?,
-                _ => Value::Undefined,
-            },
+            FsOperation::Stat | FsOperation::Lstat | FsOperation::Fstat => {
+                match result.downcast::<FsMetaResult>() {
+                    Ok(FsMetaResult::Metadata(metadata)) => self.fs_metadata_value(
+                        metadata,
+                        self.fs_option_is_true(second_arg_value.as_ref(), "bigint"),
+                    )?,
+                    _ => Value::Undefined,
+                }
+            }
             _ => match result.downcast::<FsMetaResult>() {
                 Ok(result) => {
                     let directory = logical_args

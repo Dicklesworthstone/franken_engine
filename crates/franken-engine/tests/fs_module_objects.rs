@@ -998,6 +998,162 @@ fn a_failed_operation_describes_itself_to_callbacks_and_promises() {
     );
 }
 
+/// The expected lines are what Node 22, 24 and 26 print for the same program.
+#[test]
+fn status_calls_answer_as_in_node() {
+    let long = "x".repeat(300);
+    let too_long =
+        |call: &str| format!("Error ENAMETOOLONG ENAMETOOLONG: name too long, {call} '{long}'");
+    let missing = |call: &str, name: &str| {
+        format!("Error ENOENT ENOENT: no such file or directory, {call} '{name}'")
+    };
+    let mut rows: Vec<(String, String)> = Vec::new();
+    for name in ["stat", "lstat"] {
+        let mut row = |arguments: &str, expected: String| {
+            rows.push((format!("fs.{name}Sync({arguments})"), expected));
+        };
+        for path in ["missing", "dir/none/x", ""] {
+            row(
+                &format!("'{path}', {{ throwIfNoEntry: false }}"),
+                "undefined".into(),
+            );
+        }
+        // The setting is about a missing file, and only `false` counts.
+        row("long, { throwIfNoEntry: false }", too_long(name));
+        for other in ["undefined", "null", "0", "''", "true"] {
+            row(
+                &format!("'missing', {{ throwIfNoEntry: {other} }}"),
+                missing(name, "missing"),
+            );
+        }
+        row(
+            "'missing', { throwIfNoEntry: false, bigint: true }",
+            "undefined".into(),
+        );
+        for (options, size) in [
+            ("{ throwIfNoEntry: false }", "number 10"),
+            ("{ bigint: true }", "bigint 10"),
+            ("{ bigint: 1 }", "number 10"),
+        ] {
+            rows.push((
+                format!(
+                    "(() => {{ const {{ size }} = fs.{name}Sync('a.txt', {options}); \
+                         return typeof size + ' ' + size; }})()"
+                ),
+                size.into(),
+            ));
+        }
+    }
+    rows.push((
+        "(() => { const s = fs.statSync('a.txt', { bigint: true }); \
+         return [typeof s.mode, typeof s.mtimeMs, s.mtime instanceof Date, s.isFile()]; })()"
+            .into(),
+        "bigint,bigint,true,true".into(),
+    ));
+    rows.extend(
+        [
+            (
+                "fs.statSync('a.txt/x', { throwIfNoEntry: false })",
+                "undefined".into(),
+            ),
+            (
+                "fs.lstatSync('a.txt/x', { throwIfNoEntry: false })",
+                "Error ENOTDIR ENOTDIR: not a directory, lstat 'a.txt/x'".into(),
+            ),
+            (
+                "fs.statSync('loop', { throwIfNoEntry: false })",
+                "Error ELOOP ELOOP: too many symbolic links encountered, stat 'loop'".into(),
+            ),
+            (
+                "fs.lstatSync('loop', { throwIfNoEntry: false }).isSymbolicLink()",
+                "true".into(),
+            ),
+            ("fs.existsSync('loop')", "false".into()),
+            ("fs.existsSync(long)", "false".into()),
+            ("fs.existsSync('a.txt/x')", "false".into()),
+            ("fs.openSync(long)", too_long("open")),
+            ("fs.readdirSync(long)", too_long("scandir")),
+            ("fs.mkdirSync(long)", too_long("mkdir")),
+            ("fs.writeFileSync(long, '')", too_long("open")),
+            ("fs.accessSync(long)", too_long("access")),
+            ("fs.rmSync(long, { force: true })", too_long("lstat")),
+            ("fs.cpSync('missing', 'to')", missing("lstat", "missing")),
+            (
+                "fs.cpSync('dir/missing', 'to')",
+                missing("lstat", "dir/missing"),
+            ),
+            (
+                "fs.cpSync('dir/../missing', 'to')",
+                missing("lstat", "dir/../missing"),
+            ),
+            (
+                "fs.cpSync('dir/../missing', 'to', { dereference: true })",
+                missing("stat", "dir/../missing"),
+            ),
+            (
+                "(() => { try { fs.cpSync('dir/../missing', 'to'); } \
+                 catch (e) { return [e.path, e.syscall, e.stack.split('\\n')[0]]; } })()",
+                "dir/../missing,lstat,Error: ENOENT: no such file or directory, \
+                 lstat 'dir/../missing'"
+                    .into(),
+            ),
+        ]
+        .map(|(call, expected): (&str, String)| (call.to_string(), expected)),
+    );
+    let root = tempfile::tempdir().expect("sandbox");
+    std::fs::write(root.path().join("a.txt"), "text of a\n").expect("file");
+    std::fs::create_dir(root.path().join("dir")).expect("directory");
+    std::os::unix::fs::symlink("loop", root.path().join("loop")).expect("link to itself");
+    let calls: Vec<_> = rows
+        .iter()
+        .map(|(call, _)| format!("() => {call}"))
+        .collect();
+    let output = run(
+        &format!(
+            "const fs = require('fs'); const long = 'x'.repeat(300); \
+             for (const f of [{}]) {{ try {{ console.log(String(f())); }} \
+             catch (e) {{ console.log(e.name + ' ' + e.code + ' ' + e.message); }} }}",
+            calls.join(", ")
+        ),
+        root.path(),
+        &["fs_read", "fs_write"],
+    )
+    .expect("every row can be caught");
+    assert_eq!(output.len(), rows.len());
+    for (line, (call, expected)) in output.iter().zip(&rows) {
+        assert_eq!(line, expected, "{call}");
+    }
+}
+
+/// Node 22 knows `throwIfNoEntry` for the synchronous calls only. (Node 24
+/// answers `undefined` here too.) `bigint` works in all three forms.
+#[test]
+fn deferred_status_calls_take_bigint_and_no_missing_file() {
+    let root = tempfile::tempdir().expect("sandbox");
+    std::fs::write(root.path().join("a.txt"), "text of a\n").expect("file");
+    let output = run_granting(
+        "const fs = require('fs'); const big = { bigint: true }, quiet = { throwIfNoEntry: false }; \
+         fs.stat('a.txt', big, (e, s) => { console.log(e, typeof s.size); \
+         fs.stat('missing', quiet, (e, s) => { console.log(e.code, s); \
+         fs.promises.lstat('a.txt', big).then((s) => { console.log(typeof s.size); \
+         fs.promises.stat('missing', quiet).catch((e) => console.log(e.code)); }); }); });",
+        root.path(),
+        &[
+            "vm_dispatch",
+            "heap_allocate",
+            "builtin",
+            "console",
+            "timer",
+            "fs_read",
+        ],
+    )
+    .expect("answers are delivered");
+    assert_eq!(
+        output,
+        ["null bigint", "ENOENT undefined", "bigint", "ENOENT"]
+    );
+}
+
 #[test]
 fn a_directory_is_removed_only_when_asked_to() {
     let root = tempfile::tempdir().expect("sandbox");

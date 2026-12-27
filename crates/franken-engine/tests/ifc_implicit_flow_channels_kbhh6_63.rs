@@ -4780,6 +4780,38 @@ fn the_size_of_a_buffer_is_public_when_only_its_bytes_are_protected() {
     );
 }
 
+/// What a status call answers shows which settings it got.
+#[test]
+fn the_answer_of_a_status_call_carries_the_label_of_its_settings() {
+    let steered = [
+        (
+            "throwIfNoEntry",
+            "let v = 0; try { v = fs.statSync('missing', { throwIfNoEntry: [true, false][b] }); } \
+             catch { v = 1; } if (v === undefined) emit(i);",
+        ),
+        (
+            "bigint",
+            "if (typeof fs.statSync('secret.txt', { bigint: [false, true][b] }).mode === 'bigint') \
+             emit(i);",
+        ),
+    ];
+    // No request may depend on what the file system answered, whatever the
+    // settings were, so requests cannot show the difference.
+    for sink in [Sink::File, Sink::Console] {
+        for (name, body) in steered {
+            let body = format!(
+                "{COMMONJS} for (let i = 0; i < {BITS}; i++) {{ const b = bitAt(i);\n{body}\n}}"
+            );
+            let public = OPPOSITES.map(|text| run(&body, sink, false, text, false).output);
+            assert_ne!(public[0], public[1], "{name} {sink:?}: not live");
+            for text in OPPOSITES {
+                let sent = run(&body, sink, true, text, true).output;
+                assert!(sent.is_empty(), "{name} {sink:?}: {sent:?}");
+            }
+        }
+    }
+}
+
 /// `ifc.file_read_class` protects what a file holds. Its size follows from
 /// that, its kind and its times do not.
 #[test]

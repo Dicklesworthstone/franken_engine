@@ -259,7 +259,7 @@ fn syscall(operation: FsOperation, code: &str) -> &'static str {
         FsOperation::Exists | FsOperation::Access => "access",
         FsOperation::Stat => "stat",
         FsOperation::Lstat | FsOperation::Realpath => "lstat",
-        FsOperation::Remove if code == "ENOENT" => "lstat",
+        FsOperation::Remove if matches!(code, "ENOENT" | "ENAMETOOLONG") => "lstat",
         FsOperation::Remove => "rm",
         FsOperation::ReadDir => "scandir",
         FsOperation::Mkdir => "mkdir",

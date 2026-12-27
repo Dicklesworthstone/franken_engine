@@ -1914,6 +1914,46 @@ fn a_recursive_mkdir_names_the_first_directory_it_made() {
     );
 }
 
+#[cfg(unix)]
+#[test]
+fn a_name_that_leads_nowhere_is_no_file() {
+    let scratch = ScratchDir::new();
+    std::os::unix::fs::symlink("loop", scratch.path.join("loop")).expect("link to itself");
+    let provider = SandboxedHostIo::with_root(&scratch.path).expect("provider");
+    let ask_for = |operation, path: String| {
+        provider.perform(
+            &HostIoRequest::FsMeta {
+                operation,
+                path,
+                arguments: Vec::new(),
+                data: Vec::new(),
+            },
+            &[HostIoCapability::FsRead],
+        )
+    };
+    let ask = |operation| ask_for(operation, "x".repeat(300));
+    for path in ["x".repeat(300), "loop".into(), "loop/x".into()] {
+        assert!(matches!(
+            ask_for(FsOperation::Exists, path),
+            Ok(HostIoResponse::FsMeta {
+                result: FsMetaResult::Bool(false)
+            })
+        ));
+    }
+    for operation in [
+        FsOperation::Stat,
+        FsOperation::Lstat,
+        FsOperation::Access,
+        FsOperation::ReadDir,
+    ] {
+        let outcome = ask(operation);
+        assert!(
+            matches!(&outcome, Err(HostIoError::Fs { code, .. }) if code == "ENAMETOOLONG"),
+            "{operation:?}: {outcome:?}"
+        );
+    }
+}
+
 #[test]
 fn sandboxed_fs_meta_operations_are_typed_and_path_jailed() {
     let scratch = ScratchDir::new();

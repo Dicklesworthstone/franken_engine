@@ -207,7 +207,13 @@
   }
   wholeFileWrite('writeFile');
   wholeFileWrite('appendFile');
-  optional('stat', fs.statSync, valueResult, ['bigint']);
+  const statSync = fs.statSync;
+  // Since Node 24 this form of `stat` knows `throwIfNoEntry` too. The engine
+  // looks at the release when it gets the setting under this name.
+  optional('stat', function (path, settings) {
+    return statSync(path, settings === undefined || settings === null || typeof settings !== 'object'
+      ? settings : { bigint: settings.bigint, deferredThrowIfNoEntry: settings.throwIfNoEntry });
+  }, valueResult, ['bigint', 'throwIfNoEntry']);
   optional('lstat', fs.lstatSync, valueResult, ['bigint']);
   optional('readdir', fs.readdirSync, valueResult, ['encoding', 'withFileTypes', 'recursive']);
   optional('mkdir', fs.mkdirSync, function (value) { return value === undefined ? [null] : [null, value]; }, ['mode', 'recursive']);

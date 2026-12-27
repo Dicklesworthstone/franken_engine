@@ -1457,7 +1457,17 @@ impl SandboxedHostIo {
             std::io::ErrorKind::NotADirectory => "ENOTDIR",
             std::io::ErrorKind::IsADirectory => "EISDIR",
             std::io::ErrorKind::DirectoryNotEmpty => "ENOTEMPTY",
+            // EPERM is 1 on every Unix, and has the same kind as EACCES.
+            std::io::ErrorKind::PermissionDenied if err.raw_os_error() == Some(1) => "EPERM",
             std::io::ErrorKind::PermissionDenied => "EACCES",
+            std::io::ErrorKind::InvalidFilename => "ENAMETOOLONG",
+            std::io::ErrorKind::ReadOnlyFilesystem => "EROFS",
+            std::io::ErrorKind::StorageFull => "ENOSPC",
+            std::io::ErrorKind::FileTooLarge => "EFBIG",
+            std::io::ErrorKind::CrossesDevices => "EXDEV",
+            std::io::ErrorKind::ResourceBusy => "EBUSY",
+            std::io::ErrorKind::ExecutableFileBusy => "ETXTBSY",
+            std::io::ErrorKind::TooManyLinks => "EMLINK",
             std::io::ErrorKind::InvalidInput | std::io::ErrorKind::InvalidData => "EINVAL",
             _ => "EIO",
         };
@@ -2894,11 +2904,7 @@ impl SandboxedHostIo {
                 {
                     match self.read_target(raw, true, control) {
                         Ok(_) => FsMetaResult::Bool(true),
-                        Err(HostIoError::Fs { code, .. })
-                            if code == "ENOENT" || code == "ENOTDIR" =>
-                        {
-                            FsMetaResult::Bool(false)
-                        }
+                        Err(HostIoError::Fs { .. }) => FsMetaResult::Bool(false),
                         Err(err) => return Err(err),
                     }
                 }

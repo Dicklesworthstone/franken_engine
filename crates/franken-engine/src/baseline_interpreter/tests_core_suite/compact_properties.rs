@@ -713,8 +713,69 @@ fn compact_property_guards_recheck_receivers_inside_blocks_and_loops() {
 }
 
 #[test]
+fn compact_this_field_preserves_every_budget_and_checkpoint_cut() {
+    let mut module = test_module(vec![
+        Ir3Instruction::LoadThis { dst: 1 },
+        Ir3Instruction::GetPropertyStatic {
+            obj: 1,
+            key_pool_index: 0,
+            dst: 1,
+        },
+        Ir3Instruction::Return { value: 1 },
+    ]);
+    module.constant_pool = vec![JsString::from("data")];
+    let plan = CompactTier1Program::compile(&module).expect("receiver plan");
+    let first = plan.instruction_at(0).expect("receiver cell");
+    assert_eq!(first.opcode, CompactTier1Opcode::LoadThis);
+    assert_eq!(first.aara_block_run, 2);
+    for cancel_at in [None, Some(1), Some(2)] {
+        for budget in 0..=3 {
+            let mut config = test_quickjs_config();
+            config.instruction_budget = budget;
+            if let Some(density) = cancel_at {
+                let token = CancellationToken::new();
+                token.cancel();
+                config.checkpoint_density = density;
+                config.cancellation_token = Some(token);
+            }
+            let make_core = || {
+                let (mut core, object) = ordinary_read_core(config.clone());
+                core.set_reg(1, Value::Null);
+                core.active_cjs_context = Some(CjsModuleContext {
+                    module_object: object,
+                    exports_object: object,
+                    module_specifier: "main.cjs".into(),
+                });
+                core.sync_estimated_memory_bytes().unwrap();
+                core
+            };
+            let mut compact = make_core();
+            let mut baseline = make_core();
+            let actual = compact.run_loop_labeled_with_compact_tier1(&module, Some(&plan));
+            let expected = baseline.run_loop_labeled(&module);
+            if budget == 3 && cancel_at.is_none() {
+                assert_eq!(actual.as_ref().unwrap().value, Value::Int(41));
+                assert_eq!(compact.tier_i_instructions_executed, 2);
+            } else {
+                assert!(actual.is_err());
+            }
+            assert_property_outcomes_match(actual, expected);
+            assert_property_state_matches(&compact, &baseline);
+        }
+    }
+}
+
+#[test]
 fn compact_property_fallbacks_in_real_programs_run_guest_effects_once() {
     let cases = [
+        (
+            "class A { constructor(){this.x=7} } class B extends A { constructor(){ let read=()=>this.x; try{ read() } catch(e){ console.log(e.name) } super(); this.y=read() } } new B();",
+            "ReferenceError",
+        ),
+        (
+            "const a={x:2}, b={pad:0,x:7}; function read(){return this.x} let s=read.call(a)+read.call(b); delete a.x; Object.setPrototypeOf(a,{x:11}); console.log(s+read.call(a));",
+            "20",
+        ),
         (
             "let n=0, s='abc'; Object.defineProperty(String.prototype,'1',{get(){++n;return 'bad'}}); Object.defineProperty(String.prototype,'3',{get(){++n;return 'outside'}}); console.log(s[1],s[3],n);",
             "b outside 1",

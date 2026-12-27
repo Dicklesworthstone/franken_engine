@@ -16281,8 +16281,15 @@ impl InterpreterCore {
                         continue 'dispatch;
                     }
                     self.clear_pending_hostcall_result_label();
-                    let key_val = self.member_key_primitive(module, &obj_val, key_val)?;
-                    let property_key = self.executable_property_key_from_value(&key_val);
+                    // A pool name (or an already converted computed string)
+                    // needs neither guest coercion nor another string clone.
+                    let property_key = match key_val {
+                        Value::Str(name) => RuntimePropertyKey::String(name),
+                        key => {
+                            let key = self.member_key_primitive(module, &obj_val, key)?;
+                            self.executable_property_key_from_value(&key)
+                        }
+                    };
                     let object_id = match &obj_val {
                         Value::Object(object_id) => Some(*object_id),
                         _ => None,

@@ -18563,6 +18563,7 @@ enum CompactTier1Opcode {
     JumpIfNullish,
     Halt,
     GetPropertyStatic,
+    LoadThis,
 }
 
 /// Fixed-width Tier-I cell. The eight-byte scalar payload holds exact integer
@@ -19472,6 +19473,9 @@ impl CompactTier1Program {
             }
             Ir3Instruction::LoadUndefined { dst } => {
                 CompactTier1Instruction::with_dst(Op::LoadUndefined, *dst, 0)
+            }
+            Ir3Instruction::LoadThis { dst } => {
+                CompactTier1Instruction::with_dst(Op::LoadThis, *dst, 0)
             }
             Ir3Instruction::Move { dst, src } => {
                 CompactTier1Instruction::with_unary(Op::Move, *dst, *src)

@@ -515,6 +515,18 @@ impl InterpreterCore {
         let dst = u32::from(instruction.dst);
         let lhs = u32::from(instruction.lhs);
         let rhs = u32::from(instruction.rhs);
+        // Keep the receiver load in the same compact block as this.field.
+        // A derived constructor (including its lexical arrows) needs Tier R's
+        // initialization check and catchable ReferenceError before super().
+        if instruction.opcode == Op::LoadThis
+            && (self.call_stack.top_derived_this_binding().is_some()
+                || self
+                    .call_stack
+                    .last()
+                    .is_some_and(|frame| frame.derived_constructor))
+        {
+            return Ok(false);
+        }
         if matches!(instruction.opcode, Op::GetProperty | Op::GetPropertyStatic) {
             let Some((object_id, value)) =
                 self.compact_own_data_property_read(&instruction, module)
@@ -576,6 +588,11 @@ impl InterpreterCore {
             Op::Baseline => unreachable!("baseline cells never enter compact dispatch"),
             Op::LoadInt | Op::LoadFloat | Op::LoadBool | Op::LoadNull | Op::LoadUndefined => {
                 self.write_reg(dst, instruction.scalar_literal())?;
+                self.ip += 1;
+            }
+            Op::LoadThis => {
+                let (receiver, label) = self.current_this_binding()?;
+                self.write_reg_with_label(dst, receiver, label)?;
                 self.ip += 1;
             }
             Op::LoadStr => {
@@ -7871,7 +7888,9 @@ impl InterpreterCore {
     ) -> Option<(Value, Option<Label>)> {
         let object = self.ordinary_own_property_read_object(object_id, key)?;
         let value = match key {
-            RuntimePropertyKey::String(name) => object.properties.get_exact_value(name)?,
+            RuntimePropertyKey::String(name) => {
+                self.ic_store.read_named(&object.properties, name)?
+            }
             RuntimePropertyKey::Symbol(_) => object.own_runtime_property_value(key)?,
         };
         if matches!(value, Value::Accessor { .. }) {
@@ -8060,10 +8079,12 @@ impl InterpreterCore {
         // may carry an unrelated non-public label. An invalid pool index
         // must still fault on Tier R at the original instruction boundary.
         let named = |key: &JsString| {
-            let runtime_key = RuntimePropertyKey::String(key.clone());
-            let object = self.ordinary_own_property_read_object(*object_id, &runtime_key)?;
+            if key.as_str() == Some("__proto__") {
+                return None;
+            }
+            let object = self.ordinary_own_property_read_storage(*object_id)?;
             Some((
-                object.properties.get_exact_value(key)?,
+                self.ic_store.read_named(&object.properties, key)?,
                 object
                     .property_labels()
                     .and_then(|labels| labels.get_exact(key)),

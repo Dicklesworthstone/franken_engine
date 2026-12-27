@@ -12,7 +12,7 @@
 //!   keeping replay digests bit-for-bit identical to canonical Tier-R.
 //! - `#![forbid(unsafe_code)]`, deterministic `BTreeMap` layout, zero `#[allow]`.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
 use std::rc::Weak;
 use std::sync::Arc;
@@ -23,7 +23,8 @@ use crate::ir_contract::Ir3Module;
 use crate::js_string::JsString;
 
 use super::dense_elems::{
-    SHAPE_FLAG_DEFAULT_DATA, SHAPE_FLAG_WRITABLE, ShapeDescriptor, ShapeDescriptorFlags,
+    ObjectProperties, SHAPE_FLAG_DEFAULT_DATA, SHAPE_FLAG_WRITABLE, ShapeDescriptor,
+    ShapeDescriptorFlags,
 };
 use super::{HeapObject, InterpreterCore, ObjectId, RuntimePropertyKey, ScopeBindingState, Value};
 
@@ -1895,6 +1896,10 @@ impl ModuleIcKey {
 #[derive(Debug, Clone, Default)]
 pub(super) struct ModuleIcStore {
     tables: BTreeMap<ModuleIcKey, ModuleIcTable>,
+    // A prediction, never proof of a hit. Ordinary dispatch can run without
+    // a module table (and while a loop has borrowed one). Keep just 64 bytes
+    // per interpreter, independent of module count and bytecode size.
+    named_slots: [Cell<u16>; 32],
 }
 
 const MAX_IC_MODULES: usize = 32;
@@ -1902,6 +1907,46 @@ const MAX_IC_MODULES: usize = 32;
 impl ModuleIcStore {
     pub(super) fn clear(&mut self) {
         self.tables.clear();
+        self.named_slots = Default::default();
+    }
+
+    // Share a prediction for the same field across methods. Mixing just
+    // the length and endpoint bytes bounds the cost even for huge names.
+    #[inline]
+    fn named_hint(&self, name: &str) -> &Cell<u16> {
+        let bytes = name.as_bytes();
+        let first = usize::from(bytes.first().copied().unwrap_or_default());
+        let last = usize::from(bytes.last().copied().unwrap_or_default());
+        let bucket = (bytes.len() % self.named_slots.len()) * 13 + first * 7 + last;
+        &self.named_slots[bucket % self.named_slots.len()]
+    }
+
+    /// Resolve against the live storage even when the previous read in this
+    /// bucket used a different module, shape, dynamic key or receiver. Checking
+    /// the actual slot name makes stale hints harmless after deletion or GC.
+    /// No value, label, access permission or heap reference is retained.
+    #[inline]
+    pub(super) fn read_named(
+        &self,
+        properties: &ObjectProperties,
+        key: &JsString,
+    ) -> Option<Value> {
+        let Some(name) = key.as_str() else {
+            return properties.get_exact_value(key);
+        };
+        if let Some(index) = frankenengine_core::object_model::canonical_array_index(name) {
+            return properties.get_index_value(index);
+        }
+        let hint = self.named_hint(name);
+        let slot = usize::from(hint.get());
+        if properties.ordinary_key_at_slot(slot) == Some(name) {
+            return properties.get_ordinary_slot_value(slot);
+        }
+        let slot = properties.ordinary_slot_of(name)?;
+        if let Ok(narrow) = u16::try_from(slot) {
+            hint.set(narrow);
+        }
+        properties.get_ordinary_slot_value(slot)
     }
 
     #[inline]
@@ -1996,6 +2041,69 @@ impl InterpreterCore {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn named_slot_predictions_follow_live_keys_and_storage() {
+        let mut table = ShapeTable::default();
+        let mut owner = ObjectProperties::new();
+        let mut shape = table.empty_plain_shape_id();
+        for (i, key) in ["a", "b", "c", "d", "e", "f", "g", "h", "i", "field"]
+            .into_iter()
+            .enumerate()
+        {
+            let (next, desc, _) = table
+                .transition_add_property(shape, key, SHAPE_FLAG_DEFAULT_DATA)
+                .unwrap();
+            owner.push_shaped_slot(desc, Value::Int(i as i64)).unwrap();
+            shape = next;
+        }
+        let mut store = ModuleIcStore::default();
+        let field = JsString::from("field");
+        assert_eq!(store.read_named(&owner, &field), Some(Value::Int(9)));
+        assert_eq!(store.named_hint("field").get(), 9);
+        owner.insert("field".into(), Value::Int(83));
+        assert_eq!(store.read_named(&owner, &field), Some(Value::Int(83)));
+        assert_eq!(store.read_named(&owner, &JsString::from("flood")), None);
+
+        // Same prediction bucket, different layout. Slot nine is live but
+        // belongs to the wrong key. A subsequent miss must stay a miss.
+        let mut other = ObjectProperties::new();
+        other.insert("field".into(), Value::Bool(true));
+        for i in 1..10 {
+            other.insert(format!("key{i}"), Value::Int(i));
+        }
+        assert_eq!(store.read_named(&other, &field), Some(Value::Bool(true)));
+        assert_eq!(store.named_hint("field").get(), 0);
+        other.remove("field");
+        assert_eq!(store.read_named(&other, &field), None);
+        other.insert(
+            "field".into(),
+            Value::Accessor {
+                get: None,
+                set: None,
+            },
+        );
+        assert!(matches!(
+            store.read_named(&other, &field),
+            Some(Value::Accessor { .. })
+        ));
+        let lone = JsString::from_code_units(&[0xD800]);
+        other.insert_exact(lone.clone(), Value::Int(92));
+        other.insert("0".into(), Value::Int(19));
+        other.insert(String::new(), Value::Null);
+        assert_eq!(
+            store.read_named(&other, &JsString::from("")),
+            Some(Value::Null)
+        );
+        assert_eq!(store.read_named(&other, &lone), Some(Value::Int(92)));
+        assert_eq!(
+            store.read_named(&other, &JsString::from("0")),
+            Some(Value::Int(19))
+        );
+        assert_eq!(store.read_named(&owner, &field), Some(Value::Int(83)));
+        store.clear();
+        assert_eq!(store.named_hint("field").get(), 0);
+    }
 
     #[test]
     fn repeated_witness_checks_every_input_before_reusing_a_digest() {

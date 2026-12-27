@@ -99,8 +99,12 @@ impl InterpreterCore {
             self.failure_place
                 .as_deref()
                 .filter(|noted| noted.error == *error)
-                .and_then(|noted| noted.frames.iter().find(|frame| !frame.is_async_boundary))
-                .filter(|frame| frame.line_number > 0)
+                // Only a call has a place of its own. If something else failed,
+                // this is the call that led there.
+                .and_then(|noted| {
+                    let mut frames = noted.frames.iter();
+                    frames.find(|frame| !frame.is_async_boundary && frame.line_number > 0)
+                })
                 .map(StackFrameInfo::format)
         }?;
         // A capability denial prints engine constants, but where it happened

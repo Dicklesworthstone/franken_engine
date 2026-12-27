@@ -265,8 +265,12 @@ fn object_freeze_prevents_property_assignment() {
         .expect_err("writing to a frozen object must fail");
 
     assert!(
-        matches!(err, InterpreterError::TypeError { ref got, .. } if got == "frozen object"),
-        "expected frozen-object TypeError, got {err:?}"
+        matches!(
+            err,
+            InterpreterError::TypeError { ref got, .. }
+                if got == "Cannot assign to read only property 'prop' of object '#<Object>'"
+        ),
+        "expected the TypeError of a store to a frozen object, got {err:?}"
     );
 }
 
@@ -425,8 +429,12 @@ fn object_freeze_prevents_new_property_addition() {
     .expect_err("adding a new property to a frozen object must fail");
 
     assert!(
-        matches!(err, InterpreterError::TypeError { ref got, .. } if got == "frozen object"),
-        "expected frozen-object TypeError on new-property addition, got {err:?}"
+        matches!(
+            err,
+            InterpreterError::TypeError { ref got, .. }
+                if got == "Cannot add property newKey, object is not extensible"
+        ),
+        "expected the TypeError of a new property of a frozen object, got {err:?}"
     );
 }
 

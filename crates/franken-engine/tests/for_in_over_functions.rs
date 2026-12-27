@@ -164,6 +164,53 @@ const CASES: &[(&str, &str, &str)] = &[
            console.log(r, s);"#,
         "xab abc",
     ),
+    // A Proxy of a function or of another Proxy, Node v26.15.1.
+    (
+        "proxy_of_a_class",
+        r#"class Top { static t = 0; } class A extends Top { static s = 1; } class B extends A { static own = 2; }
+           const keys = (o) => { const k = []; for (const x in o) k.push(x); return k.join(); };
+           const below = (o) => { const r = Object.create(o); r.x = 1; return r; };
+           const trap = { getPrototypeOf: (t) => Reflect.getPrototypeOf(t) };
+           const f = function () {}; f.a = 1; Object.setPrototypeOf(f, { p: 1 });
+           for (const handler of [{}, trap]) {
+             class C extends new Proxy(B, handler) { static c = 3; }
+             console.log(keys(new Proxy(B, handler)), keys(below(new Proxy(B, handler))), keys(C),
+                         keys(new Proxy(f, handler)), keys(new Proxy(new Proxy(B, handler), {})),
+                         keys(new Proxy(Map, handler)) === '');
+           }"#,
+        "own,s,t x,own c,own a,p own,s,t true\nown,s,t x,own c,own a,p own,s,t true",
+    ),
+    (
+        "proxy_of_a_class_deletion",
+        r#"class P { static p = 1; static q = 2; static k = 3; } class Q extends P { static o = 0; static k = 4; }
+           let r = '';
+           for (const k in new Proxy(Q, { getPrototypeOf: (t) => Reflect.getPrototypeOf(t) })) {
+             r += k; if (k === 'o') { delete P.p; delete Q.k; }
+           }
+           console.log(r);"#,
+        "okq",
+    ),
+    (
+        "proxy_of_a_proxy_order",
+        r#"const log = [];
+           const logged = (target, name) => new Proxy(target, new Proxy({}, { get(_, trap) {
+             return (...args) => { log.push(name + trap); return Reflect[trap](...args); };
+           } }));
+           for (const k in logged(logged({ a: 1 }, 'in.'), 'out.')) log.push(k);
+           console.log(log.join());"#,
+        "out.ownKeys,in.ownKeys,in.isExtensible,in.ownKeys,in.getOwnPropertyDescriptor,out.getPrototypeOf,in.getPrototypeOf,in.isExtensible,out.getOwnPropertyDescriptor,in.getOwnPropertyDescriptor,in.getOwnPropertyDescriptor,in.isExtensible,a",
+    ),
+    (
+        "proxy_prototype_refused",
+        r#"const keys = (o) => { try { const k = []; for (const x in o) k.push(x); return k.join(); } catch (e) { return e.message; } };
+           console.log(keys(new Proxy({ a: 1 }, { getPrototypeOf: () => 1 })));
+           console.log(keys(new Proxy(Object.preventExtensions({ a: 1 }), { getPrototypeOf: () => ({ p: 1 }) })));
+           const p = { p: 1 };
+           console.log(keys(new Proxy(Object.preventExtensions(Object.create(p)), { getPrototypeOf: () => p })));"#,
+        "'getPrototypeOf' on proxy: trap returned neither object nor null\n\
+         'getPrototypeOf' on proxy: proxy target is non-extensible but the trap did not return its actual prototype\n\
+         p",
+    ),
 ];
 fn console_output(source: &str) -> Result<String, String> {
     let tree = CanonicalEs2020Parser

@@ -2549,8 +2549,14 @@ impl InterpreterCore {
         // not from its backing object's link, which defaults to
         // Object.prototype (bd-9vouw.488): enumerate the backing objects of
         // the callable ancestors, then continue at the first ordinary object.
+        // What follows a callable Proxy is for its handler and target to say.
         let mut leading = Vec::new();
-        if let (Some(function), Some(module)) = (callable.as_ref(), module) {
+        if let (Some(function), Some(module)) = (
+            callable
+                .as_ref()
+                .filter(|function| !Self::is_callable_proxy(function)),
+            module,
+        ) {
             let mut prototype = self.function_value_prototype(Some(module), function)?;
             for _ in 0..MAX_PROTOTYPE_CHAIN_DEPTH {
                 if !prototype.is_callable() {
@@ -2563,6 +2569,9 @@ impl InterpreterCore {
                     other => self.function_own_property_object(module, other)?,
                 };
                 leading.extend(backing);
+                if Self::is_callable_proxy(&prototype) {
+                    break;
+                }
                 prototype = self.function_value_prototype(Some(module), &prototype)?;
             }
             if let Value::Object(prototype) = prototype {
@@ -12279,32 +12288,19 @@ impl InterpreterCore {
         Ok(result)
     }
 
-    /// The next `[[GetPrototypeOf]]` link in a for-in chain walk, honoring the
-    /// Proxy `getPrototypeOf` trap and falling through to the target when the
-    /// trap is absent; ordinary objects use their stored prototype (bd-9trje).
+    /// The next `[[GetPrototypeOf]]` link in a for-in chain walk. A Proxy
+    /// answers as it does to `Object.getPrototypeOf`; ordinary objects use
+    /// their stored prototype (bd-9trje).
     pub(super) fn proxy_aware_prototype_link(
         &mut self,
         module: Option<&Ir3Module>,
         object_id: ObjectId,
     ) -> Result<Option<ObjectId>, InterpreterError> {
-        let Some((target, handler)) = self.active_proxy_record(object_id, "getPrototypeOf")? else {
+        if self.proxy_record(object_id)?.is_none() {
             return Ok(self.observable_prototype_of(object_id));
-        };
-        match self.invoke_proxy_trap(
-            module,
-            handler,
-            "getPrototypeOf",
-            vec![self.proxy_trap_target(object_id, target)],
-        )? {
-            // Trap absent: the target's prototype governs.
-            None => Ok(self.observable_prototype_of(target)),
-            Some(Value::Object(prototype_id)) => Ok(Some(prototype_id)),
-            Some(Value::Null) => Ok(None),
-            Some(other) => Err(InterpreterError::TypeError {
-                expected: "object or null from Proxy.getPrototypeOf".to_string(),
-                got: other.type_name().to_string(),
-            }),
         }
+        let prototype = self.object_get_prototype(module, object_id, 0)?;
+        self.integrity_prototype(module, &prototype)
     }
 
     /// CopyDataProperties excludes keys *before* consulting a descriptor or

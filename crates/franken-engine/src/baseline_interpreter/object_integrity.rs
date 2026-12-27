@@ -730,7 +730,7 @@ impl InterpreterCore {
         }
     }
 
-    fn integrity_prototype(
+    pub(super) fn integrity_prototype(
         &mut self,
         module: Option<&Ir3Module>,
         value: &Value,

@@ -1197,7 +1197,9 @@ mod live_scope_revocation {
             assert!(
                 matches!(
                     error.primary_error(),
-                    OrchestratorError::Interpreter(InterpreterError::InternalError { .. })
+                    OrchestratorError::Interpreter(InterpreterError::CapabilityDenied {
+                        capability
+                    }) if capability == "fs_write"
                 ),
                 "a real provider denial is not scope cancellation: {lane:?}: {error:?}"
             );

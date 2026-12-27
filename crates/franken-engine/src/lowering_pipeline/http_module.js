@@ -320,7 +320,13 @@
     const state = this[kState];
     const seen = Object.create(null);
     let text = firstLine;
-    const line = (name, value) => { text += `${name}: ${value}\r\n`; };
+    // A value is turned into text once. What the program does to it afterwards
+    // is not sent.
+    const line = (name, value) => {
+      const shown = '' + value;
+      text += `${name}: ${shown}\r\n`;
+      return shown;
+    };
     const add = (name, value, check) => {
       if (check) validateHeaderName(name);
       const key = name.toLowerCase();
@@ -329,17 +335,18 @@
           : Buffer.from(value, 'latin1');
       }
       if (Array.isArray(value) && value.length > 1 && key === 'cookie') value = value.join('; ');
+      const shown = [];
       for (const part of Array.isArray(value) ? value : [value]) {
         if (check) validateHeaderValue(name, part);
-        line(name, part);
+        shown.push(line(name, part));
         this[kNotice](key, part);
       }
-      seen[key] = true;
-      addToHead(state.head, key, name, value);
+      // An empty list sends no line, so the server's own one is still due.
+      if (shown.length) seen[key] = true;
+      addToHead(state.head, key, name, Array.isArray(value) ? shown : shown[0]);
     };
     const own = (name, value) => {
-      line(name, value);
-      addToHead(state.head, name.toLowerCase(), name, value);
+      addToHead(state.head, name.toLowerCase(), name, line(name, value));
     };
 
     state.head = [];
@@ -1103,6 +1110,7 @@
     });
     res._keepAliveTimeout = owner.keepAliveTimeout;
     res._maxRequestsPerSocket = owner.maxRequestsPerSocket;
+    res.shouldKeepAlive = !/(?:^|\W)close(?:$|\W)/i.test(req.headers.connection);
     res.assignSocket(connection);
     res.on('finish', () => {
       if (!req._consuming) req._dump();

@@ -8980,8 +8980,65 @@ impl InterpreterCore {
             path,
             method,
             headers,
+            keep_alive: self.http_agent_keeps_alive(args)?,
             response_callback,
         })
+    }
+
+    /// The global agent keeps connections alive, a request without an agent
+    /// does not, and any other agent says it.
+    fn http_agent_keeps_alive(&self, args: RegRange) -> Result<bool, InterpreterError> {
+        for index in 0..args.count.min(2) {
+            let Some(options @ Value::Object(_)) = self.builtin_arg(args, index)? else {
+                continue;
+            };
+            match self.fs_object_property(&options, "agent") {
+                Some(Value::Bool(false)) => return Ok(false),
+                Some(agent @ Value::Object(_)) => {
+                    return Ok(matches!(
+                        self.fs_object_property(&agent, "keepAlive"),
+                        Some(Value::Bool(true))
+                    ));
+                }
+                _ => {}
+            }
+        }
+        Ok(true)
+    }
+
+    /// The fields as a server receives them: Node's client adds how the
+    /// connection goes on and where the body ends.
+    fn http_client_wire_headers(state: &HttpClientRequestState) -> HttpHeaders {
+        let mut headers = state.headers.clone();
+        let mut add = |name: &str, value: String| {
+            headers
+                .entry(name.to_ascii_lowercase())
+                .or_insert_with(|| HttpHeaderValue {
+                    original_name: name.to_string(),
+                    array_values: None,
+                    value,
+                });
+        };
+        let connection = if state.keep_alive {
+            "keep-alive"
+        } else {
+            "close"
+        };
+        add("Connection", connection.to_string());
+        let says_its_length = state.headers.contains_key("content-length")
+            || state.headers.contains_key("transfer-encoding");
+        let has_no_body = matches!(
+            state.method.as_str(),
+            "GET" | "HEAD" | "DELETE" | "OPTIONS" | "TRACE" | "CONNECT"
+        );
+        if !says_its_length && !has_no_body {
+            if state.streamed {
+                add("Transfer-Encoding", "chunked".to_string());
+            } else {
+                add("Content-Length", state.body.len().to_string());
+            }
+        }
+        headers
     }
 
     pub(super) fn http_receiver_id(
@@ -9091,6 +9148,8 @@ impl InterpreterCore {
             path: resolved.path,
             method: resolved.method,
             headers: resolved.headers,
+            keep_alive: resolved.keep_alive,
+            streamed: false,
             body: Vec::new(),
             ended: false,
             response_callback: resolved.response_callback,
@@ -9269,6 +9328,7 @@ impl InterpreterCore {
                     ("httpVersion", Value::str("1.1")),
                     ("socket", Value::Object(socket)),
                     ("readable", Value::Bool(true)),
+                    ("complete", Value::Bool(false)),
                 ],
             )?;
             self.apply_memory_component_delta(0, retained)?;
@@ -10163,6 +10223,9 @@ impl InterpreterCore {
         let label = self.writable_invocation_label_with_receiver(args, receiver_register)?;
         if let Some(value) = self.builtin_arg(args, 0)? {
             self.http_append_client_body(request, &value, label)?;
+            if let Some(state) = self.http_client_requests.get_mut(&request) {
+                state.streamed = true;
+            }
         } else {
             self.join_http_client_request_lifecycle_label(request, &label)?;
         }
@@ -10596,13 +10659,13 @@ impl InterpreterCore {
                         })
                         .map(|_| ());
                 }
-                let (publication_bytes, header_count) = {
+                let (publication_bytes, header_count, wire_headers) = {
                     let state = self
                         .http_client_requests
                         .get(&request)
                         .ok_or(InterpreterError::ObjectNotFound { id: request.0 })?;
-                    let header_bytes = state
-                        .headers
+                    let wire_headers = Self::http_client_wire_headers(state);
+                    let header_bytes = wire_headers
                         .values()
                         .map(|header| {
                             header
@@ -10618,7 +10681,8 @@ impl InterpreterCore {
                             .saturating_add(header_bytes.saturating_mul(2))
                             .saturating_add(state.method.len())
                             .saturating_add(state.path.len()),
-                        state.headers.len(),
+                        wire_headers.len(),
+                        wire_headers,
                     )
                 };
                 self.charge_http_work(publication_bytes, header_count)?;
@@ -10646,8 +10710,8 @@ impl InterpreterCore {
                     true,
                     None,
                 )?;
-                let headers = self.alloc_http_headers_object(&request_state.headers)?;
-                let raw_headers = self.alloc_http_raw_headers(&request_state.headers)?;
+                let headers = self.alloc_http_headers_object(&wire_headers)?;
+                let raw_headers = self.alloc_http_raw_headers(&wire_headers)?;
                 self.set_object_property(
                     message,
                     "method".to_string(),
@@ -10932,6 +10996,7 @@ impl InterpreterCore {
                 };
                 let publication = (|| {
                     self.set_object_property(message, "readable".to_string(), Value::Bool(false))?;
+                    self.set_object_property(message, "complete".to_string(), Value::Bool(true))?;
                     let _ = self.emit_loopback_event(
                         module,
                         message,

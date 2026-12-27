@@ -28,6 +28,30 @@ const routes = {
   '/moved': (req, res) => { res.writeHead(302, { Location: '/plain' }); res.end(); },
   '/cookies': (req, res) => { res.setHeader('Set-Cookie', ['a=1', 'b=2']); res.end('c'); },
   '/head': (req, res) => { res.setHeader('Content-Length', 4); res.end('body'); },
+  '/values': (req, res) => {
+    res.setHeader('Content-Disposition', 'attachment; filename=a.txt');
+    res.setHeader('X-Link', new URL('http://a/b'));
+    res.setHeader('X-List', ['a', 5, { toString() { return 'own text'; } }]);
+    res.end('x');
+  },
+  '/empty': (req, res) => {
+    for (const name of ['Content-Length', 'Connection', 'X-None']) res.setHeader(name, []);
+    res.end('x');
+  },
+  '/once': (req, res) => {
+    const list = ['kept'];
+    let asked = 0;
+    const shown = { toString() { return 'text'; }, valueOf() { asked += 1; return asked; } };
+    res.writeHead(200, { 'X-List': list, 'X-Shown': shown, 'X-Asked': [shown] });
+    list[0] = 'changed';
+    list.push('added');
+    shown.valueOf = () => 'changed';
+    res.end();
+  },
+  '/framing': (req, res) => {
+    const { 'content-length': length, 'transfer-encoding': coding, connection } = req.headers;
+    req.resume().on('end', () => { log('framing', req.method, length, coding, connection, req.complete); res.end(); });
+  },
   '/upload': (req, res) => {
     const parts = [];
     req.on('data', (part) => { parts.push(part); });
@@ -87,10 +111,12 @@ const server = http.createServer({ ServerResponse: Tagged }, (req, res) => {
 function ask(path, options = {}, body) {
   return new Promise((resolve) => {
     const request = http.request({ host: '127.0.0.1', port: server.address().port, path, ...options }, (answer) => {
+      if (answer.complete) log(path, 'complete before its end');
       let text = '';
       answer.setEncoding('utf8');
       answer.on('data', (part) => { text += part; });
       answer.on('end', () => {
+        if (!answer.complete) log(path, 'not complete');
         const headers = Object.keys(answer.headers).filter((name) => !['date', 'keep-alive', 'connection'].includes(name))
           .sort().map((name) => `${name}: ${JSON.stringify(answer.headers[name])}`);
         log(options.method || 'GET', path, answer.statusCode, answer.statusMessage, `{${headers.join(', ')}}`, JSON.stringify(text));
@@ -98,7 +124,10 @@ function ask(path, options = {}, body) {
       });
     });
     request.on('error', (error) => { log(path, 'error', error.code, error.message); resolve(); });
-    if (body === undefined) request.end();
+    if (Array.isArray(body)) {
+      for (const part of body) request.write(part);
+      request.end();
+    } else if (body === undefined) request.end();
     else request.end(body);
   });
 }
@@ -118,6 +147,16 @@ const returned = server.listen(0, '127.0.0.1', async () => {
   await ask('/iterate', { method: 'POST', headers: { 'Content-Length': 5 } }, 'hello');
   await ask('/unread', { method: 'POST', headers: { 'Content-Length': 5 } }, 'hello');
   await ask('/piped', { method: 'POST', headers: { 'Content-Length': 5 } }, 'hello');
+  await ask('/values');
+  await ask('/empty');
+  await ask('/once');
+  const kept = new http.Agent({ keepAlive: true });
+  await ask('/framing', { method: 'POST', agent: false }, 'hello');
+  await ask('/framing', { method: 'POST' });
+  await ask('/framing', { method: 'PUT', agent: new http.Agent() }, ['he', 'llo']);
+  await ask('/framing', { method: 'PATCH', agent: kept }, 'h\u00e9llo');
+  await ask('/framing', { method: 'POST', headers: { Connection: 'close', 'Content-Length': 5 } }, 'hello');
+  await ask('/framing', { method: 'DELETE' });
   await ask('/dropped');
   try { server.listen(0); } catch (error) { log('listen twice', error.code); }
   await new Promise((resolve) => { setTimeout(resolve, 20); });

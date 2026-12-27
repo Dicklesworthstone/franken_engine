@@ -19890,6 +19890,8 @@ impl InterpreterCore {
             // a class). They aborted the whole program. Syntax the parser or
             // lowering does not support (`UnsupportedSyntax`) stays a refusal:
             // it says nothing about the source being invalid.
+            // The limits are those of the run, as for a module that it loads.
+            let options = self.config.module_parser_options.clone();
             let parse = |text: String| {
                 CanonicalEs2020Parser.parse_with_options(
                     ParserSource {
@@ -19897,7 +19899,7 @@ impl InterpreterCore {
                         text,
                     },
                     ParseGoal::Script,
-                    &ParserOptions::default(),
+                    &options,
                 )
             };
             // An import or export declaration in the function body

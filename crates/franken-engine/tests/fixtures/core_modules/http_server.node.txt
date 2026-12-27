@@ -24,6 +24,21 @@ PUT /text 200 OK {content-length: "12", x-tag: "own class"} "6 characters"
 POST /iterate 200 OK {content-length: "7", x-tag: "own class"} "5 bytes"
 POST /unread 200 OK {content-length: "8", x-tag: "own class"} "not read"
 POST /piped 200 OK {transfer-encoding: "chunked", x-tag: "own class"} "hello"
+GET /values 200 OK {content-disposition: "attachment; filename=a.txt", content-length: "1", x-link: "http://a/b", x-list: "a, 5, own text", x-tag: "own class"} "x"
+GET /empty 200 OK {content-length: "1", x-tag: "own class"} "x"
+GET /once 200 OK {transfer-encoding: "chunked", x-asked: "2", x-list: "kept", x-shown: "1", x-tag: "own class"} ""
+framing POST 5  close true
+POST /framing 200 OK {content-length: "0", x-tag: "own class"} ""
+framing POST 0  keep-alive true
+POST /framing 200 OK {content-length: "0", x-tag: "own class"} ""
+framing PUT  chunked close true
+PUT /framing 200 OK {content-length: "0", x-tag: "own class"} ""
+framing PATCH 6  keep-alive true
+PATCH /framing 200 OK {content-length: "0", x-tag: "own class"} ""
+framing POST 5  close true
+POST /framing 200 OK {content-length: "0", x-tag: "own class"} ""
+framing DELETE   keep-alive true
+DELETE /framing 200 OK {content-length: "0", x-tag: "own class"} ""
 /dropped error ECONNRESET socket hang up
 listen twice ERR_SERVER_ALREADY_LISTEN
 events res prefinish, true true, ended, res finish, res close

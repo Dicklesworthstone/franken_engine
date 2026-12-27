@@ -20378,6 +20378,11 @@ struct HttpClientRequestState {
     path: String,
     method: String,
     headers: HttpHeaders,
+    /// What the request's agent decided about its connection.
+    keep_alive: bool,
+    /// The program wrote before it ended the request, so the head went out
+    /// before the length of the body was known.
+    streamed: bool,
     body: Vec<u8>,
     ended: bool,
     response_callback: Option<Value>,
@@ -20397,6 +20402,7 @@ struct ResolvedHttpRequest {
     path: String,
     method: String,
     headers: HttpHeaders,
+    keep_alive: bool,
     response_callback: Option<Value>,
 }
 

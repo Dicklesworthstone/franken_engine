@@ -305,6 +305,8 @@ impl InterpreterCore {
                 path: _,
                 method: _,
                 headers: _,
+                keep_alive: _,
+                streamed: _,
                 body: _,
                 ended: _,
                 response_callback,

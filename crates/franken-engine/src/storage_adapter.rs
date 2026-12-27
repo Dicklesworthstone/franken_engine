@@ -2367,6 +2367,17 @@ fn wait_while_busy<T, E>(
     }
 }
 
+/// Whether another process holds or changed the database. If it is held for as
+/// long as the driver waits by itself, the driver names a broken contract
+/// instead of a busy file; only its text tells the two apart.
+#[cfg(feature = "sibling-persistence")]
+fn held_elsewhere(error: &sqlmodel_core::Error) -> bool {
+    error.is_retryable()
+        || error
+            .to_string()
+            .contains("remained busy through busy_timeout")
+}
+
 /// Why a step of a state transaction failed. `busy` means that another process
 /// holds or changed the database, so the whole transaction can run again.
 #[cfg(feature = "sibling-persistence")]
@@ -2393,7 +2404,7 @@ impl From<sqlmodel_core::Error> for StateStepError {
                 if failure.message.starts_with("database is busy")
         );
         Self {
-            busy: busy_while_opening || error.is_retryable(),
+            busy: busy_while_opening || held_elsewhere(&error),
             detail: error.to_string(),
         }
     }
@@ -2533,7 +2544,7 @@ impl DurableFrankensqliteBackend {
                     .with_exclusive_transaction_result(&mut steps)
             },
             |error| match error {
-                FrankenExclusiveTransactionError::Database(error) => error.is_retryable(),
+                FrankenExclusiveTransactionError::Database(error) => held_elsewhere(error),
                 FrankenExclusiveTransactionError::Operation(step) => step.busy,
                 FrankenExclusiveTransactionError::OperationRollback { .. } => false,
             },
@@ -6456,6 +6467,40 @@ mod tests {
                 .expect("no write is lost");
             assert_eq!(record.revision, 3);
         }
+    }
+
+    /// The driver itself gives up after five seconds, which a strict connection
+    /// does not let anyone change; `STATE_DB_WAIT` promises ten.
+    #[test]
+    #[cfg(feature = "sibling-persistence")]
+    fn a_state_operation_waits_longer_than_the_driver_does() {
+        const HELD: std::time::Duration = std::time::Duration::from_millis(5_500);
+        let dir = tempfile::tempdir().expect("state directory");
+        let path = dir.path().join("state.db");
+        let waiting = DurableFrankensqliteBackend::open_file(&path).expect("open");
+        let (hold, held) = std::sync::mpsc::channel();
+        std::thread::scope(|scope| {
+            let path = &path;
+            scope.spawn(move || {
+                DurableFrankensqliteBackend::open_file(path)
+                    .expect("open beside it")
+                    .transact(|_| {
+                        hold.send(()).expect("the other user is there");
+                        std::thread::sleep(HELD);
+                        Ok(())
+                    })
+                    .expect("hold the database");
+            });
+            held.recv().expect("the database is held");
+            let started = std::time::Instant::now();
+            waiting
+                .transact(|_| Ok(()))
+                .expect("wait for the other user");
+            assert!(
+                started.elapsed() > std::time::Duration::from_secs(5),
+                "the wait was longer than the driver's own"
+            );
+        });
     }
 
     #[test]

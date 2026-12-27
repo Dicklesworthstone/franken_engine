@@ -807,11 +807,20 @@ impl InterpreterCore {
         })
     }
 
+    /// In Node 24 and 26 an imported CommonJS module also has its `module.exports`
+    /// under that name, whatever the file sets there itself.
+    pub(super) fn whole_cjs_export_name(&self) -> Option<JsString> {
+        (self.config.node_builtins.major() >= 24).then(|| JsString::from("module.exports"))
+    }
+
     pub(super) fn declare_cjs_link_exports(
         &mut self,
         specifier: &str,
     ) -> Result<(), InterpreterError> {
         self.declare_module_export_binding(specifier, &JsString::from("default"), None)?;
+        if let Some(name) = self.whole_cjs_export_name() {
+            self.declare_module_export_binding(specifier, &name, None)?;
+        }
         let count = self.module_state.modules[specifier].cjs_export_names.len();
         for index in 0..count {
             self.json_charge_work()?;

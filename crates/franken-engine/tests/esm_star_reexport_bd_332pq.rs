@@ -9,10 +9,10 @@ use std::path::Path;
 
 use frankenengine_engine::ast::ParseGoal;
 use frankenengine_engine::baseline_interpreter::LaneChoice;
-use frankenengine_engine::execution_orchestrator::LabFixtureExecutionOrchestratorExt as _;
 use frankenengine_engine::execution_orchestrator::{
     ExecutionOrchestrator, ExtensionPackage, OrchestratorConfig,
 };
+use frankenengine_engine::runtime_config::{NodeBuiltinTarget, RuntimeConfig};
 
 /// Modules every case can re-export.
 const LIBRARY: &[(&str, &str)] = &[
@@ -24,6 +24,10 @@ const LIBRARY: &[(&str, &str)] = &[
 ];
 
 fn run(root: &Path, lane: LaneChoice) -> Result<Vec<String>, String> {
+    run_as(root, lane, NodeBuiltinTarget::default())
+}
+
+fn run_as(root: &Path, lane: LaneChoice, node: NodeBuiltinTarget) -> Result<Vec<String>, String> {
     let entry = root.join("app.mjs");
     let package = ExtensionPackage {
         extension_id: "esm-star-reexport".to_string(),
@@ -34,11 +38,17 @@ fn run(root: &Path, lane: LaneChoice) -> Result<Vec<String>, String> {
         version: "1.0.0".to_string(),
         metadata: Default::default(),
     };
-    ExecutionOrchestrator::new(OrchestratorConfig {
-        force_lane: Some(lane),
-        parse_goal: ParseGoal::Module,
-        ..OrchestratorConfig::default()
-    })
+    let mut runtime = RuntimeConfig::default();
+    runtime.execution.node_builtins = node;
+    ExecutionOrchestrator::try_new_lab_with_runtime_config(
+        OrchestratorConfig {
+            force_lane: Some(lane),
+            parse_goal: ParseGoal::Module,
+            ..OrchestratorConfig::default()
+        },
+        runtime,
+    )
+    .expect("a recorded release")
     .execute(&package)
     .map(|result| {
         result
@@ -1050,4 +1060,96 @@ fn native_facades_reject_unpublished_required_names() {
         )],
         "does not provide an export named 'definitelyMissingNativeExport'",
     );
+}
+
+/// The names of an imported CommonJS module (bd-od1om). The rows are the
+/// output of Node v22.24.0, v24.24.0 and v26.15.1, the last two alike.
+#[test]
+fn an_imported_commonjs_module_has_the_names_of_the_release() {
+    let root = persistent_module_root("bd_od1om");
+    for (name, source) in [
+        (
+            "plain.cjs",
+            "exports.a = 1; exports.b = function () { return 2; };",
+        ),
+        (
+            "own.cjs",
+            "exports['module.exports'] = 'mine'; exports.c = 3;",
+        ),
+        (
+            "interop.cjs",
+            "Object.defineProperty(exports, '__esModule', { value: true }); exports.default = 'inner'; exports.d = 4;",
+        ),
+        (
+            "fn.cjs",
+            "module.exports = function named() { return 5; }; module.exports.e = 5;",
+        ),
+        ("again.cjs", "module.exports = require('./plain.cjs');"),
+        ("star.mjs", "export * from './plain.cjs';"),
+        (
+            "named.mjs",
+            "import whole, { 'module.exports' as also } from './plain.cjs'; export const same = whole === also;",
+        ),
+        (
+            "app.mjs",
+            "import * as plain from './plain.cjs';
+import * as own from './own.cjs';
+import * as interop from './interop.cjs';
+import * as fn from './fn.cjs';
+import * as again from './again.cjs';
+import * as star from './star.mjs';
+import * as path from 'node:path';
+import { createRequire } from 'node:module';
+const require = createRequire(import.meta.url);
+for (const m of [plain, own, interop, fn, again, star]) {
+  console.log(Object.keys(m).join(), m['module.exports'] === m.default, typeof m['module.exports'], typeof m.default);
+}
+console.log('module.exports' in path);
+const late = await import('./fn.cjs');
+console.log(Object.keys(late).join(), late === fn);
+console.log(require('./plain.cjs') === plain.default, Object.keys(require('./own.cjs')).join());
+console.log(Object.keys(require('./star.mjs')).join());
+await import('./named.mjs').then((m) => console.log(m.same), (e) => console.log(e.name));
+",
+        ),
+    ] {
+        std::fs::write(root.join(name), source).expect("fixture file");
+    }
+    let node22 = [
+        "a,b,default false undefined object",
+        "c,default,module.exports false string object",
+        "__esModule,d,default false undefined object",
+        "default,e false undefined function",
+        "a,b,default false undefined object",
+        "a,b true undefined undefined",
+        "false",
+        "default,e true",
+        "true module.exports,c",
+        "a,b",
+        "SyntaxError",
+    ];
+    let later = [
+        "a,b,default,module.exports true object object",
+        "c,default,module.exports true object object",
+        "__esModule,d,default,module.exports true object object",
+        "default,e,module.exports true function function",
+        "a,b,default,module.exports true object object",
+        "a,b,module.exports false object undefined",
+        "false",
+        "default,e,module.exports true",
+        "true module.exports,c",
+        "a,b",
+        "true",
+    ];
+    for (node, expected) in [
+        (NodeBuiltinTarget::Node22, node22),
+        (NodeBuiltinTarget::Node24, later),
+        (NodeBuiltinTarget::Node26, later),
+    ] {
+        for lane in [LaneChoice::QuickJs, LaneChoice::V8] {
+            let actual = run_as(&root, lane, node)
+                .unwrap_or_else(|error| panic!("{node:?} {lane:?}: {error}"));
+            assert_eq!(actual, expected, "{node:?} {lane:?}");
+        }
+    }
 }

@@ -14418,6 +14418,7 @@ impl InterpreterCore {
         module: Option<&Ir3Module>,
         context: &CjsModuleContext,
     ) -> Result<(), InterpreterError> {
+        let whole = self.whole_cjs_export_name();
         let observation = self.begin_property_observation([])?;
         let mut exports_label = Label::Public;
         let selected = (|| {
@@ -14430,11 +14431,9 @@ impl InterpreterCore {
             )?;
             let label = self.json_parse_context_label()?;
             exports_label = label.clone();
-            self.register_module_export_exact_labeled(
-                JsString::from("default"),
-                value.clone(),
-                label,
-            )?;
+            for name in std::iter::once(JsString::from("default")).chain(whole.clone()) {
+                self.register_module_export_exact_labeled(name, value.clone(), label.clone())?;
+            }
             Ok(value)
         })();
         let export_value = self.finish_property_read_observation(observation, selected)?;
@@ -14467,7 +14466,7 @@ impl InterpreterCore {
             };
             self.label_module_names(&context.module_specifier, &exports_label)?;
             for (key, value) in properties {
-                if key.as_str() == Some("default") {
+                if key.as_str() == Some("default") || whole.as_ref() == Some(&key) {
                     continue;
                 }
                 let property = RuntimePropertyKey::String(key.clone());

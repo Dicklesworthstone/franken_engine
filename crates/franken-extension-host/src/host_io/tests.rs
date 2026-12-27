@@ -126,8 +126,12 @@ fn serde_round_trips_requests_responses_and_errors() {
             mode: 0o100600,
             modified_millis: 1_000,
             is_file: true,
-            is_directory: false,
-            is_symbolic_link: false,
+            created: FsTime {
+                millis: -5,
+                nanos: 999_999,
+            },
+            inode: u64::MAX,
+            ..FsMetadata::default()
         }),
     };
     let json = serde_json::to_string(&response).expect("serialize fs meta response");
@@ -1954,6 +1958,166 @@ fn a_name_that_leads_nowhere_is_no_file() {
     }
 }
 
+/// The three ways to ask agree with the standard library.
+#[cfg(unix)]
+#[test]
+fn a_status_answer_tells_everything_the_filesystem_knows() {
+    use std::os::unix::fs::MetadataExt;
+    let scratch = ScratchDir::new();
+    std::fs::write(scratch.path.join("file"), vec![1; 5_000]).expect("file");
+    std::fs::hard_link(scratch.path.join("file"), scratch.path.join("twin")).expect("twin");
+    std::fs::create_dir(scratch.path.join("folder")).expect("folder");
+    std::os::unix::fs::symlink("file", scratch.path.join("link")).expect("link");
+    let provider = SandboxedHostIo::with_root(&scratch.path).expect("provider");
+    let time = |seconds: i64, nanoseconds: i64| FsTime {
+        millis: seconds * 1_000 + nanoseconds / 1_000_000,
+        nanos: u32::try_from(nanoseconds % 1_000_000).expect("below a million"),
+    };
+    let expected = |file: &std::fs::Metadata| {
+        let modified = time(file.mtime(), file.mtime_nsec());
+        let created = file.created().map_or(FsTime::default(), |created| {
+            let since = created
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("after 1970");
+            time(
+                i64::try_from(since.as_secs()).expect("this era"),
+                since.subsec_nanos().into(),
+            )
+        });
+        FsMetadata {
+            size: file.size(),
+            mode: file.mode(),
+            modified_millis: modified.millis,
+            is_file: file.is_file(),
+            is_directory: file.is_dir(),
+            is_symbolic_link: file.is_symlink(),
+            modified_nanos: modified.nanos,
+            accessed: time(file.atime(), file.atime_nsec()),
+            changed: time(file.ctime(), file.ctime_nsec()),
+            created,
+            device: file.dev(),
+            inode: file.ino(),
+            links: file.nlink(),
+            uid: file.uid(),
+            gid: file.gid(),
+            special_device: file.rdev(),
+            block_size: file.blksize(),
+            blocks: file.blocks(),
+        }
+    };
+    let asked = |operation, path: &str| {
+        let answer = provider.perform(
+            &HostIoRequest::FsMeta {
+                operation,
+                path: path.to_string(),
+                arguments: Vec::new(),
+                data: Vec::new(),
+            },
+            &[HostIoCapability::FsRead],
+        );
+        match answer {
+            Ok(HostIoResponse::FsMeta {
+                result: FsMetaResult::Metadata(metadata),
+            }) => metadata,
+            other => panic!("{operation:?} {path}: {other:?}"),
+        }
+    };
+    for path in ["file", "folder", "link"] {
+        let host = scratch.path.join(path);
+        for (operation, file) in [
+            (FsOperation::Stat, std::fs::metadata(&host)),
+            (FsOperation::Lstat, std::fs::symlink_metadata(&host)),
+        ] {
+            let mut answer = asked(operation, path);
+            let mut wanted = expected(&file.expect("status"));
+            assert_ne!(answer.accessed, FsTime::default());
+            // Following a link reads it, which may count as an access.
+            answer.accessed = FsTime::default();
+            wanted.accessed = FsTime::default();
+            if wanted.created == FsTime::default() {
+                // The standard library does not know it here either.
+                answer.created = FsTime::default();
+            }
+            assert_eq!(answer, wanted, "{operation:?} {path}");
+        }
+    }
+    assert_eq!(asked(FsOperation::Stat, "twin").links, 2);
+}
+
+/// A recording made before the engine kept these facts still replays.
+#[test]
+fn an_older_status_answer_reads_as_zeros() {
+    let old = r#"{"size":3,"mode":33188,"modified_millis":7,"is_file":true,
+        "is_directory":false,"is_symbolic_link":false}"#;
+    assert_eq!(
+        serde_json::from_str::<FsMetadata>(old).expect("older answer"),
+        FsMetadata {
+            size: 3,
+            mode: 33_188,
+            modified_millis: 7,
+            is_file: true,
+            ..FsMetadata::default()
+        }
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_directory_entry_tells_a_socket_and_records_only_special_kinds() {
+    let scratch = ScratchDir::new();
+    std::fs::write(scratch.path.join("a.txt"), "a").expect("file");
+    // An address may have 107 bytes, and the folder for temporary files can
+    // be longer than that. A node of this kind has no such limit.
+    rustix::fs::mknodat(
+        rustix::fs::CWD,
+        &scratch.path.join("s.sock"),
+        rustix::fs::FileType::Socket,
+        rustix::fs::Mode::RUSR,
+        0,
+    )
+    .expect("socket");
+    let provider = SandboxedHostIo::with_root(&scratch.path).expect("provider");
+    let outcome = provider.perform(
+        &HostIoRequest::FsMeta {
+            operation: FsOperation::ReadDir,
+            path: ".".to_string(),
+            arguments: vec!["with_file_types=true".to_string()],
+            data: Vec::new(),
+        },
+        &[HostIoCapability::FsRead],
+    );
+    let Ok(HostIoResponse::FsMeta {
+        result: FsMetaResult::DirEntries(entries),
+    }) = outcome
+    else {
+        panic!("{outcome:?}");
+    };
+    assert_eq!(
+        entries
+            .iter()
+            .map(|entry| (entry.name.as_str(), entry.is_file, entry.special))
+            .collect::<Vec<_>>(),
+        [("a.txt", true, 0), ("s.sock", false, 5)]
+    );
+    // A recording of ordinary entries stays as it was before.
+    let plain = r#"{"name":"a.txt","is_file":true,"is_directory":false,"is_symbolic_link":false}"#;
+    assert_eq!(serde_json::to_string(&entries[0]).expect("entry"), plain);
+    for entry in &entries {
+        let text = serde_json::to_string(entry).expect("entry");
+        assert_eq!(
+            &serde_json::from_str::<FsDirEntry>(&text).expect("entry"),
+            entry
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_time_before_1970_rounds_down() {
+    let time = FsTime::new(-1, 999_000_001_u32);
+    assert_eq!((time.millis, time.nanos), (-1, 1));
+}
+
 #[test]
 fn sandboxed_fs_meta_operations_are_typed_and_path_jailed() {
     let scratch = ScratchDir::new();
@@ -2023,6 +2187,7 @@ fn sandboxed_fs_meta_operations_are_typed_and_path_jailed() {
                 is_file: true,
                 is_directory: false,
                 is_symbolic_link: false,
+                special: 0,
             }])
         }
     );

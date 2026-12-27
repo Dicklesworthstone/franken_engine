@@ -197,7 +197,7 @@ fn hidden_entries_need_a_matching_segment_and_nullable_repeats_keep_their_suffix
             console.log(fs.globSync('*(?(a|b)|*)').sort().join('|'));
             console.log(fs.globSync('+(?(a|b)|*)v').sort().join('|'));
             const typed=fs.globSync('**/.*',{withFileTypes:true});
-            console.log(typed.length,typed.every(e=>typeof e.parentPath==='string' && e.path===undefined));"#,
+            console.log(typed.length,typed.every(e=>typeof e.parentPath==='string' && e.path===e.parentPath));"#,
             root.path(),
             &["fs_read"],
             lane,

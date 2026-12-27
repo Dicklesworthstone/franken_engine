@@ -90,6 +90,7 @@ mod event_target;
 mod export_calls;
 mod fetch;
 mod form_data_intrinsics;
+mod fs_classes;
 mod fs_error;
 mod implicit_flow;
 use implicit_flow::CallbackResult;
@@ -161,9 +162,9 @@ use frankenengine_core::object_model::{
 };
 use frankenengine_extension_host::host_effect_journal::InMemoryHostEffectJournal;
 use frankenengine_extension_host::host_io::{
-    FsDirEntry, FsMetaResult, FsMetadata, FsOperation, HostIoError, HostIoExceptionProvenance,
-    HostIoOutcome, HostIoProvider, HostIoRecorder, SANDBOXED_HOST_IO_MAX_RANDOM_BYTES_PER_REQUEST,
-    validate_environment_name,
+    FsDirEntry, FsMetaResult, FsMetadata, FsOperation, FsTime, HostIoError,
+    HostIoExceptionProvenance, HostIoOutcome, HostIoProvider, HostIoRecorder,
+    SANDBOXED_HOST_IO_MAX_RANDOM_BYTES_PER_REQUEST, validate_environment_name,
 };
 use frankenengine_extension_host::process_spawn::{
     ProcessExit, ProcessLaunch, ProcessSignal, ProcessSpawnError, ProcessSpawnProvider,
@@ -1728,6 +1729,7 @@ fn canonical_builtin_prototype_name(name: &str) -> Option<&'static str> {
         _ => temporal::class(name)
             .map(|class| class.name)
             .or_else(|| crypto_keys::class(name).map(|class| class.name))
+            .or_else(|| fs_classes::class(name).map(|class| class.name))
             .or_else(|| crypto_streams::class(name).map(|class| class.name)),
     }
 }
@@ -4662,6 +4664,11 @@ pub enum BuiltinFunctionKind {
     /// `toString` of an error that shows its `code`, which `module_specifier`
     /// is.
     NodeErrorToString,
+    /// A member of `fs.Stats` or `fs.Dirent` without a kind of its own, named
+    /// `Class.member` by `module_specifier`.
+    FsClassMember,
+    /// The setter of one of the dates of `fs.Stats`.
+    FsStatsDateSetter,
 }
 
 /// Annex B B.2.2.2-14: each String HTML method's tag and attribute name.
@@ -6656,11 +6663,15 @@ impl BuiltinFunction {
             BuiltinFunctionKind::TimerHasRef => "hasRef",
             BuiltinFunctionKind::TimerRef => "ref",
             BuiltinFunctionKind::TimerUnref => "unref",
-            BuiltinFunctionKind::FsStatsIsFile | BuiltinFunctionKind::FsDirentIsFile => "isFile",
-            BuiltinFunctionKind::FsStatsIsDirectory | BuiltinFunctionKind::FsDirentIsDirectory => {
-                "isDirectory"
+            BuiltinFunctionKind::FsStatsIsFile
+            | BuiltinFunctionKind::FsStatsIsDirectory
+            | BuiltinFunctionKind::FsEntryIsSymbolicLink
+            | BuiltinFunctionKind::FsDirentIsFile
+            | BuiltinFunctionKind::FsDirentIsDirectory
+            | BuiltinFunctionKind::FsClassMember => {
+                fs_classes::metadata(&self.module_specifier).map_or("", |(name, _)| name)
             }
-            BuiltinFunctionKind::FsEntryIsSymbolicLink => "isSymbolicLink",
+            BuiltinFunctionKind::FsStatsDateSetter => "set",
             BuiltinFunctionKind::EmitterOnce => "once",
             BuiltinFunctionKind::EmitterOff => "removeListener",
             BuiltinFunctionKind::EmitterRemoveAllListeners => "removeAllListeners",
@@ -7211,6 +7222,25 @@ impl BuiltinFunction {
         }
         if self.kind == K::KeyObjectMethod {
             return crypto_keys::metadata(&self.module_specifier).map(|(_, length)| length);
+        }
+        if matches!(
+            self.kind,
+            K::FsStatsIsFile
+                | K::FsStatsIsDirectory
+                | K::FsEntryIsSymbolicLink
+                | K::FsDirentIsFile
+                | K::FsDirentIsDirectory
+                | K::FsClassMember
+        ) {
+            return fs_classes::metadata(&self.module_specifier).map(|(_, length)| length);
+        }
+        if self.kind == K::FsStatsDateSetter {
+            return Some(1);
+        }
+        if self.kind == K::StandardConstructor
+            && let Some(class) = fs_classes::class(&self.module_specifier)
+        {
+            return Some(class.length);
         }
         if self.kind == K::StandardConstructor
             && let Some(class) = temporal::class(&self.module_specifier)
@@ -11993,8 +12023,8 @@ struct HeapObjectRare {
     /// Engine-private state of built-in and host objects whose internal slots
     /// are inaccessible to guest property operations, reflection, and
     /// integrity levels (bd-9vouw.150): legacy `ClientRequest`, `TextDecoder`,
-    /// `Intl.*` resolved options, `FsStats`/`FsDirent` predicates, timer
-    /// handles, and `timers/promises` interval iterators.
+    /// `Intl.*` resolved options, timer handles, and `timers/promises`
+    /// interval iterators.
     host_slots: Option<Box<HostObjectSlots>>,
 }
 
@@ -12116,7 +12146,6 @@ enum HostObjectSlots {
     LegacyClientRequest(LegacyClientRequestSlots),
     TextDecoder(TextDecoderSlots),
     IntlResolved(ObjectId),
-    FsEntryKind(FsEntryKindSlots),
     TimerHandle(u32),
     TimersPromisesInterval(TimersPromisesIntervalSlots),
     IteratorHelper(IteratorHelperSlots),
@@ -12164,13 +12193,6 @@ struct TextDecoderSlots {
     fatal: bool,
     ignore_bom: bool,
     state: i64,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-struct FsEntryKindSlots {
-    is_file: bool,
-    is_directory: bool,
-    is_symbolic_link: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -12297,13 +12319,6 @@ impl HeapObject {
     fn intl_resolved_id(&self) -> Option<ObjectId> {
         match self.host_slots() {
             Some(HostObjectSlots::IntlResolved(resolved_id)) => Some(*resolved_id),
-            _ => None,
-        }
-    }
-
-    fn fs_entry_kind_slots(&self) -> Option<FsEntryKindSlots> {
-        match self.host_slots() {
-            Some(HostObjectSlots::FsEntryKind(slots)) => Some(*slots),
             _ => None,
         }
     }
@@ -13340,7 +13355,6 @@ fn validate_heap_symbol_references(
                 }
                 HostObjectSlots::TextDecoder(_)
                 | HostObjectSlots::IntlResolved(_)
-                | HostObjectSlots::FsEntryKind(_)
                 | HostObjectSlots::TimerHandle(_)
                 | HostObjectSlots::EventTarget(_)
                 | HostObjectSlots::AbortController(_)

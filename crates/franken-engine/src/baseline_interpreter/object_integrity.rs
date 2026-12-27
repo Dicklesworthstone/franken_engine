@@ -477,15 +477,17 @@ impl InterpreterCore {
     /// ES2020 19.5.6.2 (ES2021 20.5.7.2 for AggregateError): each
     /// NativeError constructor's [[Prototype]] is %Error%, so a read of a
     /// static it lacks (`RangeError.captureStackTrace`) continues on Error.
-    /// Node's key classes extend one another.
+    /// Node's key classes and those of `fs.Stats` extend one another.
     pub(super) fn native_error_constructor_parent(function: &Value) -> Option<Value> {
         let Value::BuiltinFunction(builtin) = function else {
             return None;
         };
         if builtin.kind == BuiltinFunctionKind::StandardConstructor
-            && let Some(class) = crypto_keys::class(&builtin.module_specifier)
+            && let Some(parent) = crypto_keys::class(&builtin.module_specifier)
+                .map(|class| class.parent)
+                .or_else(|| fs_classes::class(&builtin.module_specifier).map(|class| class.parent))
         {
-            return class.parent.map(|parent| {
+            return parent.map(|parent| {
                 Value::BuiltinFunction(BuiltinFunction::standard_constructor(parent))
             });
         }

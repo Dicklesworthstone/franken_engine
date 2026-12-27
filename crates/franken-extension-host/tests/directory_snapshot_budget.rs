@@ -50,6 +50,7 @@ fn decoded_names_and_entry_storage_fit_exactly_or_fail_as_a_whole() {
                 is_file: true,
                 is_directory: false,
                 is_symbolic_link: false,
+                special: 0,
             }])
         } else {
             FsMetaResult::Strings(vec!["entry".to_string()])

@@ -795,6 +795,9 @@ fn builtin_use(builtin: &BuiltinFunction) -> BuiltinUse {
         // the frames.
         K::ErrorCaptureStackTrace => BuiltinUse::Stores(2),
         K::ErrorStackSetter => BuiltinUse::Stores(0),
+        // The first read of a date keeps it on the answer that was asked.
+        K::FsStatsDateSetter => BuiltinUse::Stores(0),
+        K::FsClassMember if fs_classes::reads_a_date(builtin) => BuiltinUse::Stores(0),
         K::ArrayCopyWithin => BuiltinUse::Stores(3),
         K::ArrayFill => BuiltinUse::Except(0),
         K::MapDelete | K::SetAdd | K::SetDelete => BuiltinUse::Stores(1),
@@ -1044,6 +1047,12 @@ fn builtin_use(builtin: &BuiltinFunction) -> BuiltinUse {
         | K::BufferToJson
         | K::CryptoCopy
         | K::KeyObjectMethod
+        | K::FsStatsIsFile
+        | K::FsStatsIsDirectory
+        | K::FsEntryIsSymbolicLink
+        | K::FsDirentIsFile
+        | K::FsDirentIsDirectory
+        | K::FsClassMember
         | K::CryptoStreamGetter
         | K::ErrorStackGetter
         | K::CallSiteMethod

@@ -3788,25 +3788,12 @@ impl InterpreterCore {
             | BuiltinFunctionKind::FsStatsIsDirectory
             | BuiltinFunctionKind::FsEntryIsSymbolicLink
             | BuiltinFunctionKind::FsDirentIsFile
-            | BuiltinFunctionKind::FsDirentIsDirectory => {
-                let receiver = receiver.unwrap_or(Value::Undefined);
-                let Value::Object(object_id) = receiver else {
-                    return Ok(Value::Bool(false));
-                };
-                let value = self
-                    .heap
-                    .get(object_id.0 as usize)
-                    .and_then(HeapObject::fs_entry_kind_slots)
-                    .map(|slots| match builtin.kind {
-                        BuiltinFunctionKind::FsStatsIsFile
-                        | BuiltinFunctionKind::FsDirentIsFile => slots.is_file,
-                        BuiltinFunctionKind::FsStatsIsDirectory
-                        | BuiltinFunctionKind::FsDirentIsDirectory => slots.is_directory,
-                        BuiltinFunctionKind::FsEntryIsSymbolicLink => slots.is_symbolic_link,
-                        _ => unreachable!("filesystem predicate arm only contains fs predicates"),
-                    })
-                    .unwrap_or(false);
-                Ok(Value::Bool(value))
+            | BuiltinFunctionKind::FsDirentIsDirectory
+            | BuiltinFunctionKind::FsClassMember => {
+                self.fs_class_member(module, builtin, args, receiver, receiver_register)
+            }
+            BuiltinFunctionKind::FsStatsDateSetter => {
+                self.set_file_date(module, builtin, args, receiver)
             }
             BuiltinFunctionKind::HttpClientRequestWrite => {
                 self.http_client_write(receiver, args, receiver_register)
@@ -18563,6 +18550,7 @@ impl InterpreterCore {
                                     | BuiltinFunctionKind::WebAssemblyConstructor
                             ) || standard_name.and_then(temporal::class).is_some()
                                 || standard_name.and_then(crypto_keys::class).is_some()
+                                || standard_name.and_then(fs_classes::class).is_some()
                                 || standard_name.and_then(crypto_streams::class).is_some()
                                 || standard_name
                                     .and_then(disposal::Hint::from_constructor)

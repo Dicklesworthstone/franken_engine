@@ -8709,21 +8709,6 @@ impl InterpreterCore {
             ("URLSearchParams", "forEach") => Some(BuiltinFunction::new_kind(
                 BuiltinFunctionKind::UrlSearchParamsForEach,
             )),
-            ("FsStats", "isFile") => Some(BuiltinFunction::new_kind(
-                BuiltinFunctionKind::FsStatsIsFile,
-            )),
-            ("FsStats", "isDirectory") => Some(BuiltinFunction::new_kind(
-                BuiltinFunctionKind::FsStatsIsDirectory,
-            )),
-            ("FsStats" | "FsDirent", "isSymbolicLink") => Some(BuiltinFunction::new_kind(
-                BuiltinFunctionKind::FsEntryIsSymbolicLink,
-            )),
-            ("FsDirent", "isFile") => Some(BuiltinFunction::new_kind(
-                BuiltinFunctionKind::FsDirentIsFile,
-            )),
-            ("FsDirent", "isDirectory") => Some(BuiltinFunction::new_kind(
-                BuiltinFunctionKind::FsDirentIsDirectory,
-            )),
             // bd-3894s slice (2b): the writable `ClientRequest` returned by
             // `http.request(url[, opts])` exposes `.write`/`.end` via member access,
             // exactly like Map/Set/Date expose their methods through the `__type`

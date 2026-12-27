@@ -522,7 +522,6 @@ impl InterpreterCore {
                 }
                 HostObjectSlots::TextDecoder(_)
                 | HostObjectSlots::FetchHeaders(_)
-                | HostObjectSlots::FsEntryKind(_)
                 | HostObjectSlots::TimerHandle(_)
                 | HostObjectSlots::CallableIdentity(_)
                 | HostObjectSlots::ExoticIdentity(_)

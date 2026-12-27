@@ -25,7 +25,8 @@ use crate::parser::{CanonicalEs2020Parser, ParserOptions, ParserSource};
 
 pub(super) const MODULE_BINDING: &str = "%fs_module";
 // Compose callbacks, directory iteration and copying on one filesystem object.
-// All adapters retain the same private host calls and admission boundary.
+// All adapters retain the same private host calls and admission boundary. The
+// two native classes come before the adapters that make entries of their own.
 const SOURCE: &str = concat!(
     "(",
     include_str!("fs_callbacks.js"),
@@ -35,11 +36,17 @@ const SOURCE: &str = concat!(
     ")(",
     "(",
     include_str!("fs_directory.js"),
-    ")((",
+    ")(",
+    "(function (fs) {\n\
+     fs.Dirent = __franken_fs_class('Dirent');\n\
+     fs.Stats = __franken_fs_class('Stats');\n\
+     return fs;\n\
+     })",
+    "((",
     include_str!("fs_copy.js"),
     ")(",
     include_str!("fs_module.js"),
-    "))))",
+    ")))))",
 );
 pub(super) const SOURCE_BYTES: usize = SOURCE.len();
 // One immutable parser template shared by fs and fs/promises. Every program
@@ -47,9 +54,10 @@ pub(super) const SOURCE_BYTES: usize = SOURCE.len();
 static FILESYSTEM_SOURCE: NativeModuleSource = NativeModuleSource::new("franken:fs", SOURCE);
 const PROMISE_READ_INTRINSIC: &str = "%FsReadPromise";
 const QUEUE_MICROTASK_INTRINSIC: &str = "%FsQueueMicrotask";
-const PLACEHOLDERS: [(&str, &str); 2] = [
+const PLACEHOLDERS: [(&str, &str); 3] = [
     ("__franken_fs_read", "%FsRead"),
     ("__franken_fs_write", "%FsWrite"),
+    ("__franken_fs_class", "%FsClass"),
 ];
 const GLOBALS: [&str; 17] = [
     "Promise",
@@ -77,6 +85,7 @@ pub(super) fn intrinsic_capability(name: &str) -> Option<&'static str> {
         "%FsWrite" => Some("fs:write"),
         PROMISE_READ_INTRINSIC => Some(crate::capability::FS_READ_PROMISE_CAPABILITY),
         QUEUE_MICROTASK_INTRINSIC => Some("builtin:FsQueueMicrotask"),
+        "%FsClass" => Some("builtin:FsClass"),
         _ => None,
     }
 }
@@ -1235,6 +1244,7 @@ mod tests {
             "%ForAwaitCall".into(),
             "%ForAwaitIterator".into(),
             "%ForAwaitTypeError".into(),
+            "%FsClass".into(),
             "%FsQueueMicrotask".into(),
             "%FsRead".into(),
             "%FsWrite".into(),
@@ -1386,7 +1396,7 @@ mod tests {
         assert!(ordinary_names.contains("Buffer"));
         assert!(ordinary_names.contains("Promise"));
         assert!(!ordinary_names.contains("globalThis"));
-        for intrinsic in ["%FsRead", "%FsWrite", "%FsQueueMicrotask"] {
+        for intrinsic in ["%FsRead", "%FsWrite", "%FsQueueMicrotask", "%FsClass"] {
             assert!(ordinary_names.contains(intrinsic));
             assert!(protected_names.contains(intrinsic));
         }

@@ -1354,13 +1354,31 @@ impl InterpreterCore {
                 Hint::Async => "nodejs.asyncDispose",
             }));
         }
-        let holder = match self.builtin_prototypes.get(SYMBOLS) {
-            Some(id) => *id,
-            None => self.create_disposal_symbols()?,
-        };
         let key = match hint {
             Hint::Sync => "dispose",
             Hint::Async => "asyncDispose",
+        };
+        self.private_symbol(
+            SYMBOLS,
+            &[
+                ("dispose", "Symbol.dispose"),
+                ("asyncDispose", "Symbol.asyncDispose"),
+            ],
+            key,
+        )
+    }
+
+    /// The engine's own symbol `key` out of `names`, each with its
+    /// description. `holder` keeps them; the first use makes them all.
+    pub(super) fn private_symbol(
+        &mut self,
+        holder: &str,
+        names: &[(&str, &str)],
+        key: &str,
+    ) -> Result<SymbolId, InterpreterError> {
+        let holder = match self.builtin_prototypes.get(holder) {
+            Some(id) => *id,
+            None => self.create_private_symbols(holder, names)?,
         };
         match self
             .heap
@@ -1369,29 +1387,33 @@ impl InterpreterCore {
         {
             Some(Value::Symbol(id)) => Ok(id),
             _ => Err(InterpreterError::InternalError {
-                details: "missing intrinsic disposal symbol".into(),
+                details: format!("missing intrinsic symbol {key}"),
             }),
         }
     }
 
-    fn create_disposal_symbols(&mut self) -> Result<ObjectId, InterpreterError> {
+    fn create_private_symbols(
+        &mut self,
+        holder: &str,
+        names: &[(&str, &str)],
+    ) -> Result<ObjectId, InterpreterError> {
         let start = self.symbol_state.next_symbol_id;
         let old_len = self.heap.len();
         let old_bytes = self.estimated_memory_bytes;
         // All operations are private and non-reentrant. Publish the holder
-        // only after both charged identities and both properties exist.
+        // only after every charged identity and its property exist.
         let result = (|| {
-            let sync = self.allocate_private_symbol(Some("Symbol.dispose".into()))?;
-            let asynchronous = self.allocate_private_symbol(Some("Symbol.asyncDispose".into()))?;
-            self.alloc_object_with_properties(&[
-                ("dispose", Value::Symbol(sync)),
-                ("asyncDispose", Value::Symbol(asynchronous)),
-            ])
+            let mut symbols = Vec::with_capacity(names.len());
+            for &(key, description) in names {
+                let symbol = self.allocate_private_symbol(Some(description.into()))?;
+                symbols.push((key, Value::Symbol(symbol)));
+            }
+            self.alloc_object_with_properties(&symbols)
         })();
         match result {
             Ok(id) => {
                 self.mutate_builtin_prototypes(|roots| {
-                    roots.insert(SYMBOLS.to_string(), id);
+                    roots.insert(holder.to_string(), id);
                 });
                 Ok(id)
             }

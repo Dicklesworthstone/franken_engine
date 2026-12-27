@@ -4186,17 +4186,6 @@ impl InterpreterCore {
         })
     }
 
-    pub(super) fn alloc_fs_date(
-        &mut self,
-        modified_millis: i64,
-    ) -> Result<Value, InterpreterError> {
-        let date_prototype = self.ensure_builtin_prototype("Date")?;
-        let date_id = self.alloc_object_with_prototype(Some(date_prototype))?;
-        self.set_object_brand(date_id, "Date")?;
-        self.set_date_value(date_id, modified_millis as f64)?;
-        Ok(Value::Object(date_id))
-    }
-
     /// Engine-internal slots still stored as own properties (WeakSet
     /// storage, WeakRef targets and FinalizationRegistry tokens) stay out of
     /// Object.keys, for-in, JSON.stringify, spread and Object.assign, like the
@@ -4214,81 +4203,6 @@ impl InterpreterCore {
             )?;
         }
         Ok(())
-    }
-
-    pub(super) fn fs_metadata_value(
-        &mut self,
-        metadata: FsMetadata,
-        bigint: bool,
-    ) -> Result<Value, InterpreterError> {
-        let modified = self.alloc_fs_date(metadata.modified_millis)?;
-        let object_id = self.alloc_object_with_prototype(None)?;
-        self.set_object_brand(object_id, "FsStats")?;
-        self.set_object_property(
-            object_id,
-            "size".to_string(),
-            if bigint {
-                Value::BigInt(Arc::from(metadata.size.to_string()))
-            } else {
-                Value::Int(i64::try_from(metadata.size).unwrap_or(i64::MAX))
-            },
-        )?;
-        // It follows from what the file holds, unlike the rest here.
-        if let Some(class) = self.config.file_read_class {
-            let size = RuntimePropertyKey::String(JsString::from("size"));
-            let label = class.label().join(&Label::Internal);
-            self.set_own_runtime_property_label(object_id, &size, &label)?;
-        }
-        self.set_object_property(
-            object_id,
-            "mode".to_string(),
-            if bigint {
-                Value::BigInt(Arc::from(metadata.mode.to_string()))
-            } else {
-                Value::Int(i64::from(metadata.mode))
-            },
-        )?;
-        self.set_object_property(
-            object_id,
-            "mtimeMs".to_string(),
-            if bigint {
-                Value::BigInt(Arc::from(metadata.modified_millis.to_string()))
-            } else {
-                Value::Int(metadata.modified_millis)
-            },
-        )?;
-        self.set_object_property(object_id, "mtime".to_string(), modified)?;
-        self.set_host_slots(
-            object_id,
-            HostObjectSlots::FsEntryKind(FsEntryKindSlots {
-                is_file: metadata.is_file,
-                is_directory: metadata.is_directory,
-                is_symbolic_link: metadata.is_symbolic_link,
-            }),
-        )?;
-        Ok(Value::Object(object_id))
-    }
-
-    pub(super) fn fs_dir_entry_value(
-        &mut self,
-        entry: FsDirEntry,
-        parent_path: &Value,
-    ) -> Result<Value, InterpreterError> {
-        let object_id = self.alloc_object_with_prototype(None)?;
-        self.set_object_brand(object_id, "FsDirent")?;
-        self.set_object_property(object_id, "name".to_string(), Value::str(entry.name))?;
-        // The guest owns the spelling (and, for Buffer paths, identity).
-        // Never reconstruct this property from the resolved sandbox path.
-        self.set_object_property(object_id, "parentPath".to_string(), parent_path.clone())?;
-        self.set_host_slots(
-            object_id,
-            HostObjectSlots::FsEntryKind(FsEntryKindSlots {
-                is_file: entry.is_file,
-                is_directory: entry.is_directory,
-                is_symbolic_link: entry.is_symbolic_link,
-            }),
-        )?;
-        Ok(Value::Object(object_id))
     }
 
     pub(super) fn fs_meta_result_value(

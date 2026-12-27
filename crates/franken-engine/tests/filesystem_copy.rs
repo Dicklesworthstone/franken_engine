@@ -148,7 +148,7 @@ fn self_copy_conflicts_and_unsupported_metadata_never_report_completion() {
         std::fs::write(root.path().join("src/file"), b"retained").unwrap();
         let (lines, _) = run(
             "const fs=require('fs'); try{fs.cpSync('src','src/out',{recursive:true});}catch(e){console.log(e.code);}\
-             try{fs.cpSync('src/file','other',{preserveTimestamps:true});}catch(e){console.log(e.code);}",
+             try{fs.cpSync('src/file','other',{mode:1});}catch(e){console.log(e.code);}",
             root.path(), &["fs_read", "fs_write"], lane, ParseGoal::Script,
         ).expect("explicit unsupported operations");
         assert_eq!(lines, ["ERR_FS_CP_EINVAL", "ERR_FS_CP_UNSUPPORTED"]);
@@ -158,6 +158,30 @@ fn self_copy_conflicts_and_unsupported_metadata_never_report_completion() {
             std::fs::read(root.path().join("src/file")).unwrap(),
             b"retained"
         );
+    }
+}
+
+/// The time of a write stays, that of a read is the one after the copy.
+#[test]
+fn a_copy_keeps_the_times_of_its_files_when_asked() {
+    for lane in [LaneChoice::QuickJs, LaneChoice::V8] {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::create_dir(root.path().join("src")).unwrap();
+        std::fs::write(root.path().join("src/file"), b"x").unwrap();
+        let (lines, _) = run(
+            "const fs=require('fs'); fs.utimesSync('src/file',5.25,7.5); \
+             const keep={recursive:true,preserveTimestamps:true}; \
+             const at=(p)=>fs.statSync(p+'/file').mtimeMs; \
+             fs.cpSync('src','kept',keep); fs.cpSync('src','new',{recursive:true}); \
+             console.log(at('kept'),at('new')>7500); \
+             fs.promises.cp('src','later',keep).then(()=>console.log(at('later')));",
+            root.path(),
+            &["fs_read", "fs_write"],
+            lane,
+            ParseGoal::Script,
+        )
+        .expect("both forms copy");
+        assert_eq!(lines, ["7500 true", "7500"]);
     }
 }
 

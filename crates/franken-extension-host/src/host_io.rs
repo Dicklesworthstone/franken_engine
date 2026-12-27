@@ -226,8 +226,30 @@ impl FsOperation {
     }
 }
 
-/// Stable, platform-neutral subset of Node's `fs.Stats` surface.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// A point in time as a filesystem keeps it: whole milliseconds, rounded
+/// down, and the nanoseconds above them.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FsTime {
+    pub millis: i64,
+    pub nanos: u32,
+}
+
+impl FsTime {
+    #[cfg(unix)]
+    fn new(seconds: i64, nanoseconds: impl Into<i128>) -> Self {
+        const PER_MILLISECOND: i128 = 1_000_000;
+        let total = i128::from(seconds) * 1_000_000_000 + nanoseconds.into();
+        let millis = total.div_euclid(PER_MILLISECOND);
+        Self {
+            millis: i64::try_from(millis).unwrap_or(if millis > 0 { i64::MAX } else { i64::MIN }),
+            nanos: u32::try_from(total.rem_euclid(PER_MILLISECOND)).unwrap_or(0),
+        }
+    }
+}
+
+/// What Node's `fs.Stats` tells about a file. A recording from before a field
+/// was kept reads as 0 there.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FsMetadata {
     pub size: u64,
     pub mode: u32,
@@ -235,6 +257,36 @@ pub struct FsMetadata {
     pub is_file: bool,
     pub is_directory: bool,
     pub is_symbolic_link: bool,
+    /// The nanoseconds above `modified_millis`.
+    #[serde(default)]
+    pub modified_nanos: u32,
+    #[serde(default)]
+    pub accessed: FsTime,
+    /// When the file's metadata changed.
+    #[serde(default)]
+    pub changed: FsTime,
+    /// 0 where the filesystem does not know.
+    #[serde(default)]
+    pub created: FsTime,
+    #[serde(default)]
+    pub device: u64,
+    #[serde(default)]
+    pub inode: u64,
+    #[serde(default)]
+    pub links: u64,
+    #[serde(default)]
+    pub uid: u32,
+    #[serde(default)]
+    pub gid: u32,
+    /// The device that a device file stands for.
+    #[serde(default)]
+    pub special_device: u64,
+    /// The size of a good read or write.
+    #[serde(default)]
+    pub block_size: u64,
+    /// The space the file takes, in units of 512 bytes.
+    #[serde(default)]
+    pub blocks: u64,
 }
 
 /// Stable subset of a Node `Dirent` returned by `readdir({withFileTypes:true})`.
@@ -244,6 +296,14 @@ pub struct FsDirEntry {
     pub is_file: bool,
     pub is_directory: bool,
     pub is_symbolic_link: bool,
+    /// libuv's number of a pipe (4), a socket (5), a character device (6) or a
+    /// block device (7), otherwise 0.
+    #[serde(default, skip_serializing_if = "is_no_special_file")]
+    pub special: u8,
+}
+
+fn is_no_special_file(special: &u8) -> bool {
+    *special == 0
 }
 
 /// Typed result for non-streaming filesystem operations.
@@ -1715,27 +1775,99 @@ impl SandboxedHostIo {
         }
     }
 
-    /// Build the transported metadata shape directly from a descriptor-relative
-    /// `stat` result.
+    /// The metadata of `name` in `directory`, of a link itself if it is one, or
+    /// without a name that of `directory`, which may be any open file.
     #[cfg(unix)]
-    fn stat_metadata_result(stat: &rustix::fs::Stat) -> FsMetadata {
-        let file_type = rustix::fs::FileType::from_raw_mode(stat.st_mode);
-        let total_millis =
-            i128::from(stat.st_mtime) * 1000 + i128::from(stat.st_mtime_nsec) / 1_000_000;
-        let modified_millis = i64::try_from(total_millis).unwrap_or(if total_millis > 0 {
-            i64::MAX
-        } else {
-            i64::MIN
-        });
+    fn metadata(
+        directory: impl std::os::fd::AsFd,
+        name: Option<&OsStr>,
+    ) -> Result<FsMetadata, rustix::io::Errno> {
+        // Only this call knows when a file was made.
+        #[cfg(target_os = "linux")]
+        {
+            use rustix::fs::{AtFlags, StatxFlags};
+            let (path, flags) = match name {
+                Some(name) => (name, AtFlags::SYMLINK_NOFOLLOW),
+                None => (OsStr::new(""), AtFlags::EMPTY_PATH),
+            };
+            let wanted = StatxFlags::BASIC_STATS | StatxFlags::BTIME;
+            match rustix::fs::statx(directory.as_fd(), path, flags, wanted) {
+                Ok(stat) => return Ok(Self::statx_metadata(&stat)),
+                // A kernel before 4.11, or a container that forbids it.
+                Err(rustix::io::Errno::NOSYS) => {}
+                Err(error) => return Err(error),
+            }
+        }
+        let stat = match name {
+            Some(name) => rustix::fs::statat(
+                directory.as_fd(),
+                name,
+                rustix::fs::AtFlags::SYMLINK_NOFOLLOW,
+            ),
+            None => rustix::fs::fstat(directory.as_fd()),
+        }?;
+        Ok(Self::stat_metadata(&stat))
+    }
+
+    #[cfg(target_os = "linux")]
+    fn statx_metadata(stat: &rustix::fs::Statx) -> FsMetadata {
+        let time = |time: rustix::fs::StatxTimestamp| FsTime::new(time.tv_sec, time.tv_nsec);
+        let modified = time(stat.stx_mtime);
+        let file_type = rustix::fs::FileType::from_raw_mode(stat.stx_mode.into());
         FsMetadata {
-            size: u64::try_from(stat.st_size).unwrap_or(0),
-            // `st_mode` is u16 on Apple platforms and u32 elsewhere.
-            #[allow(clippy::useless_conversion)]
-            mode: u32::from(stat.st_mode),
-            modified_millis,
+            size: stat.stx_size,
+            mode: stat.stx_mode.into(),
+            modified_millis: modified.millis,
             is_file: file_type.is_file(),
             is_directory: file_type.is_dir(),
             is_symbolic_link: file_type.is_symlink(),
+            modified_nanos: modified.nanos,
+            accessed: time(stat.stx_atime),
+            changed: time(stat.stx_ctime),
+            created: time(stat.stx_btime),
+            device: rustix::fs::makedev(stat.stx_dev_major, stat.stx_dev_minor),
+            inode: stat.stx_ino,
+            links: stat.stx_nlink.into(),
+            uid: stat.stx_uid,
+            gid: stat.stx_gid,
+            special_device: rustix::fs::makedev(stat.stx_rdev_major, stat.stx_rdev_minor),
+            block_size: stat.stx_blksize.into(),
+            blocks: stat.stx_blocks,
+        }
+    }
+
+    #[cfg(unix)]
+    fn stat_metadata(stat: &rustix::fs::Stat) -> FsMetadata {
+        // The fields differ in type from platform to platform.
+        fn number<T: Default>(value: impl TryInto<T>) -> T {
+            value.try_into().unwrap_or_default()
+        }
+        let modified = FsTime::new(stat.st_mtime, stat.st_mtime_nsec);
+        let changed = FsTime::new(stat.st_ctime, stat.st_ctime_nsec);
+        let file_type = rustix::fs::FileType::from_raw_mode(stat.st_mode);
+        FsMetadata {
+            size: number(stat.st_size),
+            mode: number(stat.st_mode),
+            modified_millis: modified.millis,
+            is_file: file_type.is_file(),
+            is_directory: file_type.is_dir(),
+            is_symbolic_link: file_type.is_symlink(),
+            modified_nanos: modified.nanos,
+            accessed: FsTime::new(stat.st_atime, stat.st_atime_nsec),
+            changed,
+            #[cfg(target_vendor = "apple")]
+            created: FsTime::new(stat.st_birthtime, stat.st_birthtime_nsec),
+            // As libuv answers without a better source.
+            #[cfg(not(target_vendor = "apple"))]
+            created: changed,
+            device: number(stat.st_dev),
+            inode: number(stat.st_ino),
+            links: number(stat.st_nlink),
+            uid: stat.st_uid,
+            gid: stat.st_gid,
+            special_device: number(stat.st_rdev),
+            block_size: number(stat.st_blksize),
+            blocks: number(stat.st_blocks),
         }
     }
 
@@ -2629,9 +2761,8 @@ impl SandboxedHostIo {
         #[cfg(unix)]
         {
             self.with_fd_entry(fd, control, |entry| {
-                let stat = rustix::fs::fstat(&entry.file)
-                    .map_err(|err| Self::rustix_fs_error("fstat", &entry.guest_path, err))?;
-                Ok(Self::stat_metadata_result(&stat))
+                Self::metadata(&entry.file, None)
+                    .map_err(|err| Self::rustix_fs_error("fstat", &entry.guest_path, err))
             })
         }
     }
@@ -3005,6 +3136,13 @@ impl SandboxedHostIo {
                                 is_file: file_type.is_file(),
                                 is_directory: file_type.is_dir(),
                                 is_symbolic_link: file_type.is_symlink(),
+                                special: match file_type {
+                                    rustix::fs::FileType::Fifo => 4,
+                                    rustix::fs::FileType::Socket => 5,
+                                    rustix::fs::FileType::CharacterDevice => 6,
+                                    rustix::fs::FileType::BlockDevice => 7,
+                                    _ => 0,
+                                },
                             });
                         } else {
                             names.push(name);
@@ -3030,22 +3168,15 @@ impl SandboxedHostIo {
                 #[cfg(unix)]
                 {
                     let follow_final = operation == FsOperation::Stat;
-                    let stat = match self.read_target(raw, follow_final, control)? {
-                        ReadTarget::Directory { fd, .. } => {
-                            rustix::fs::fstat(&fd).map_err(|err| {
-                                Self::fs_error(operation.as_str(), raw, std::io::Error::from(err))
-                            })?
+                    let metadata = match self.read_target(raw, follow_final, control)? {
+                        ReadTarget::Directory { fd, .. } => Self::metadata(&fd, None),
+                        ReadTarget::Entry { parent, name, .. } => {
+                            Self::metadata(&parent, Some(&name))
                         }
-                        ReadTarget::Entry { parent, name, .. } => rustix::fs::statat(
-                            &parent,
-                            &name,
-                            rustix::fs::AtFlags::SYMLINK_NOFOLLOW,
-                        )
-                        .map_err(|err| {
-                            Self::fs_error(operation.as_str(), raw, std::io::Error::from(err))
-                        })?,
                     };
-                    FsMetaResult::Metadata(Self::stat_metadata_result(&stat))
+                    FsMetaResult::Metadata(metadata.map_err(|err| {
+                        Self::fs_error(operation.as_str(), raw, std::io::Error::from(err))
+                    })?)
                 }
             }
             FsOperation::Symlink => {

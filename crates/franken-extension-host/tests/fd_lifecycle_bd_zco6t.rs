@@ -17,8 +17,8 @@ use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use frankenengine_extension_host::host_io::{
-    FsMetaResult, FsOperation, HostIoCapability, HostIoError, HostIoProvider, HostIoRecorder,
-    HostIoRequest, HostIoResponse, InMemoryHostIoTranscript, SandboxedHostIo,
+    FsMetaResult, FsMetadata, FsOperation, HostIoCapability, HostIoError, HostIoProvider,
+    HostIoRecorder, HostIoRequest, HostIoResponse, InMemoryHostIoTranscript, SandboxedHostIo,
 };
 
 fn sandbox() -> (PathBuf, SandboxedHostIo) {
@@ -197,11 +197,28 @@ fn fstat_observes_the_held_file_after_rename_replacement_and_unlink() {
         b"a replacement with another size",
     )
     .unwrap();
-    assert_eq!(provider.stat_fd(fd).unwrap(), initial);
+    // A rename and an unlink are changes of the file itself: its change time
+    // moves, and the last name takes the last link along. All else stays.
+    let changed = |now: &FsMetadata| (now.changed.millis, now.changed.nanos);
+    let renamed = provider.stat_fd(fd).unwrap();
+    assert!(changed(&renamed) >= changed(&initial));
+    assert_eq!((initial.links, renamed.links), (1, 1));
+    let expected = FsMetadata {
+        changed: renamed.changed,
+        ..initial.clone()
+    };
+    assert_eq!(renamed, expected);
     // Remove only this test's renamed fixture. The descriptor must remain
     // usable; resolving either its old or current pathname is incorrect.
     std::fs::remove_file(root.join("renamed.txt")).unwrap();
-    assert_eq!(provider.stat_fd(fd).unwrap(), initial);
+    let unlinked = provider.stat_fd(fd).unwrap();
+    assert!(changed(&unlinked) >= changed(&renamed));
+    let expected = FsMetadata {
+        changed: unlinked.changed,
+        links: 0,
+        ..initial
+    };
+    assert_eq!(unlinked, expected);
     assert_eq!(provider.read_fd(fd, 2, None).unwrap(), b"cd");
     provider.write_fd_at(fd, b"!", Some(6)).unwrap();
     assert_eq!(provider.stat_fd(fd).unwrap().size, 7);

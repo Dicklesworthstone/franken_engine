@@ -8,6 +8,7 @@
   const readdir = fs.readdirSync;
   const realpath = fs.realpathSync;
   const lstat = fs.lstatSync;
+  const DirentClass = fs.Dirent;
   const PromiseClass = Promise;
   const promiseThen = Promise.prototype.then;
   const dispatch = queueMicrotask;
@@ -20,6 +21,7 @@
   const weakSet = WeakMap.prototype.set;
   const asyncIterator = Symbol.asyncIterator;
   const indexOf = String.prototype.indexOf;
+  const lastIndexOf = String.prototype.lastIndexOf;
   const MAX_ENTRIES = 100000;
   const MAX_NAMES = 4 * 1024 * 1024;
   const MAX_DEPTH = 64;
@@ -75,6 +77,11 @@
     descriptor.value = value; descriptor.writable = true;
     descriptor.enumerable = true; descriptor.configurable = true;
     define(object, name, descriptor);
+  }
+  // Where the caller knows an entry to be. Node 24 dropped the older `path`.
+  function place(entry, directory) {
+    property(entry, 'parentPath', directory);
+    if (entry.path !== undefined) property(entry, 'path', directory);
   }
   function snapshot(state, physical, publicPath, depth) {
     if (depth > MAX_DEPTH || physical.length > 4096 || publicPath.length > 4096) throw limit();
@@ -136,7 +143,7 @@
           state.descend = { physical: child(frame.physical, record.name),
             path: child(frame.path, record.name), depth: frame.depth + 1 };
         }
-        property(record.value, 'parentPath', frame.path);
+        place(record.value, frame.path);
         return record.value;
       }
       return null;
@@ -748,7 +755,7 @@
     // never fields a predicate can replace. Predicates are synchronous: their
     // return value is tested for truthiness, not awaited or then-inspected.
     if (config.typed) {
-      property(record.value, 'parentPath', directory);
+      place(record.value, directory);
       return !!apply(config.predicate, undefined, [record.value]);
     }
     if (apply(config.predicate, undefined, [record.name])) return true;
@@ -764,6 +771,24 @@
     }
     return value;
   }
+  // Node's path.normalize without the slash at the end.
+  function normalized(value) {
+    const root = value[0] === '/' ? '/' : '';
+    const parts = create(null);
+    let count = 0;
+    for (let start = 0; start <= value.length;) {
+      let end = start;
+      while (end < value.length && value[end] !== '/') end++;
+      const part = slice(value, start, end);
+      start = end + 1;
+      if (part === '' || part === '.') continue;
+      if (part !== '..' || (count === 0 ? root === '' : parts[count - 1] === '..')) parts[count++] = part;
+      else if (count > 0) count--;
+    }
+    let output = root;
+    for (let i = 0; i < count; i++) output += (i === 0 ? '' : '/') + parts[i];
+    return output || '.';
+  }
   function* globEntries(config) {
     if (config.include.length === 0) return;
     // A literal cwd exclusion suppresses the entire query. In contrast, Node
@@ -775,7 +800,10 @@
     const included = initialGlobs(config.include);
     const excluded = initialGlobs(config.exclude);
     const accounting = { seen: 0, names: 0, frame: undefined };
+    // An entry names its directory below `cwd` as the program spelled it.
+    const base = config.typed ? normalized(config.cwd) : '';
     function* visit(directory, relative, depth, states, exclusions) {
+      const shown = relative === '' ? base : base === '.' ? relative : child(base, relative);
       let frame;
       try { frame = snapshot(accounting, directory, directory, depth); }
       catch (failure) { if (failure && (failure.code === 'ENOENT' || failure.code === 'ENOTDIR')) return; throw failure; }
@@ -795,11 +823,11 @@
           // Evaluate before publication AND before acquiring a child snapshot.
           // A predicate may mutate the filesystem; the existing descent check
           // below must still run after it, even when no directory was yielded.
-          if (predicateExcludes(config, record, name, directory, descend)) continue;
+          if (predicateExcludes(config, record, name, shown, descend)) continue;
           if (matches) {
-            if (config.typed) property(record.value, 'parentPath', directory);
+            if (config.typed) place(record.value, shown);
             yield globResult(config, config.typed ? record.value : name,
-              config.typed ? record.name.length + directory.length : name.length);
+              config.typed ? record.name.length + shown.length : name.length);
           }
           if (descend) {
             const info = lstat(target);
@@ -811,19 +839,17 @@
         }
       } finally { accounting.names -= frame.bytes; }
     }
-    // ** includes cwd itself. Use its real metadata, not a fabricated Dirent.
+    // ** includes cwd itself, which no listing names.
     let publishedRoot = false;
     if (globAccepts(config.include, included, true)) {
       const info = lstat(physical);
       if (info.isDirectory()) {
         if (config.typed) {
-          let split = physical.length - 1;
-          while (split > 0 && physical[split] !== '/') split--;
-          const name = slice(physical, split + 1) || '/';
-          property(info, 'name', name);
-          const parent = slice(physical, 0, split) || '/';
-          property(info, 'parentPath', parent);
-          yield globResult(config, info, name.length + parent.length);
+          const split = apply(lastIndexOf, base, ['/']);
+          const name = slice(base, split + 1);
+          const parent = split < 0 ? '.' : slice(base, 0, split) || '/';
+          // 2 is a directory.
+          yield globResult(config, new DirentClass(name, 2, parent), name.length + parent.length);
         } else yield globResult(config, '.', 1);
         publishedRoot = true;
       }

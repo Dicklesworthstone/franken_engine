@@ -8,6 +8,7 @@ use std::sync::Arc;
 use frankenengine_engine::execution_orchestrator::{
     ExecutionOrchestrator, ExtensionPackage, LabFixtureExecutionOrchestratorExt, OrchestratorConfig,
 };
+use frankenengine_engine::runtime_config::{NodeBuiltinTarget, RuntimeConfig};
 use frankenengine_extension_host::host_io::{
     HostIoRecorder, InMemoryHostIoTranscript, SandboxedHostIo,
 };
@@ -28,9 +29,18 @@ fn run_granting_with_effect_count(
     root: &Path,
     capabilities: &[&str],
 ) -> Result<(Vec<String>, usize), String> {
+    let mut orchestrator = ExecutionOrchestrator::new(OrchestratorConfig::default());
+    run_on(&mut orchestrator, source, root, capabilities)
+}
+
+fn run_on(
+    orchestrator: &mut ExecutionOrchestrator,
+    source: &str,
+    root: &Path,
+    capabilities: &[&str],
+) -> Result<(Vec<String>, usize), String> {
     let provider = Arc::new(SandboxedHostIo::with_root(root).expect("sandbox provider"));
     let recorder: Arc<dyn HostIoRecorder> = Arc::new(InMemoryHostIoTranscript::recording());
-    let mut orchestrator = ExecutionOrchestrator::new(OrchestratorConfig::default());
     orchestrator.set_host_io(provider, Some(recorder));
     let capabilities = capabilities
         .iter()
@@ -1125,33 +1135,245 @@ fn status_calls_answer_as_in_node() {
     }
 }
 
-/// Node 22 knows `throwIfNoEntry` for the synchronous calls only. (Node 24
-/// answers `undefined` here too.) `bigint` works in all three forms.
+/// What a status call and a listing answer, as Node 22 prints it, and where it
+/// differs also as Node 24 does.
+const STATUS_ROWS: [(&str, &str, Option<&str>); 25] = [
+    (
+        "own(s)",
+        "dev,mode,nlink,uid,gid,rdev,blksize,ino,size,blocks,atimeMs,mtimeMs,ctimeMs,birthtimeMs",
+        None,
+    ),
+    (
+        "own(b).slice(own(s).length)",
+        ",atimeNs,mtimeNs,ctimeNs,birthtimeNs",
+        None,
+    ),
+    (
+        "own(Object.getPrototypeOf(b))",
+        "constructor,atime,mtime,ctime,birthtime,_checkModeProperty",
+        None,
+    ),
+    (
+        "own(base)",
+        "constructor,isDirectory,isFile,isBlockDevice,isCharacterDevice,isSymbolicLink,isFIFO,isSocket",
+        None,
+    ),
+    (
+        "base === Object.getPrototypeOf(Object.getPrototypeOf(b)) && base.constructor.name",
+        "StatsBase",
+        None,
+    ),
+    (
+        "[s.constructor.name, b.constructor.name, s instanceof fs.Stats, b instanceof fs.Stats, \
+         fs.Stats.length]",
+        "Stats,BigIntStats,true,false,14",
+        None,
+    ),
+    (
+        "(() => { const d = Object.getOwnPropertyDescriptor(fs.Stats.prototype, 'atime'); \
+         return [d.enumerable, d.configurable, d.get.name, d.set.name, d.get.length, d.set.length]; })()",
+        "true,true,get,set,0,1",
+        None,
+    ),
+    (
+        "(() => { const t = made(); t.mode = 0o040755; return [t.isFile(), t.isDirectory()]; })()",
+        "false,true",
+        None,
+    ),
+    (
+        "(() => { const t = made(), d = t.mtime; return [d instanceof Date, t.mtime === d, \
+         d.getTime(), t.ctime.getTime(), \
+         JSON.stringify(Object.getOwnPropertyDescriptor(t, 'mtime'))]; })()",
+        r#"true,true,13,14,{"value":"1970-01-01T00:00:00.013Z","writable":true,"enumerable":false,"configurable":false}"#,
+        Some(
+            r#"true,true,13,14,{"value":"1970-01-01T00:00:00.013Z","writable":true,"enumerable":true,"configurable":true}"#,
+        ),
+    ),
+    (
+        "(() => { const t = made(); t.mtime = 5; return [t.mtime, Object.keys(t).includes('mtime')]; })()",
+        "5,false",
+        Some("5,true"),
+    ),
+    (
+        "Object.freeze(made()).mtime",
+        "TypeError: Cannot define property mtime, object is not extensible",
+        None,
+    ),
+    (
+        "(() => { const k = []; for (const n in s) k.push(n); return k.slice(14); })()",
+        "atime,mtime,ctime,birthtime,_checkModeProperty,isDirectory,isFile,isBlockDevice,\
+         isCharacterDevice,isSymbolicLink,isFIFO,isSocket",
+        None,
+    ),
+    (
+        "JSON.stringify(made())",
+        r#"{"dev":1,"mode":33188,"nlink":3,"uid":4,"gid":5,"rdev":6,"blksize":7,"ino":8,"size":9,"blocks":10,"atimeMs":11.5,"mtimeMs":12.5,"ctimeMs":13.5,"birthtimeMs":14.5}"#,
+        None,
+    ),
+    (
+        "JSON.stringify(new fs.Stats()) + new fs.Stats().isFile()",
+        "{}false",
+        None,
+    ),
+    (
+        "kinds.map((n) => [s[n](), b[n](), fs.statSync('d')[n](), fs.lstatSync('d/link')[n]()]\
+         .map(Number).join(''))",
+        "1100,0010,0001,0000,0000,0000,0000",
+        None,
+    ),
+    (
+        "[s.size, s.blksize > 0, s.nlink, s.dev > 0, s.ino > 0, s.blocks >= 0, s.rdev]",
+        "10,true,1,true,true,true,0",
+        None,
+    ),
+    (
+        "own(s).split(',').filter((n) => typeof s[n] !== 'number' || typeof b[n] !== 'bigint')",
+        "",
+        None,
+    ),
+    (
+        "[b.mtimeMs === b.mtimeNs / 1000000n, b.mtime.getTime() === Number(b.mtimeMs), \
+         b.ino === BigInt(s.ino), Math.floor(s.mtimeMs) === Number(b.mtimeMs)]",
+        "true,true,true,true",
+        None,
+    ),
+    (
+        "own(list[0])",
+        "name,parentPath,path,Symbol(type)",
+        Some("name,parentPath,Symbol(type)"),
+    ),
+    (
+        "own(fs.Dirent.prototype)",
+        "constructor,isDirectory,isFile,isBlockDevice,isCharacterDevice,isSymbolicLink,isFIFO,isSocket",
+        None,
+    ),
+    (
+        "[list[0].constructor === fs.Dirent, fs.Dirent.name, fs.Dirent.length, \
+         Object.keys(fs.Dirent.prototype).length]",
+        "true,Dirent,3,0",
+        None,
+    ),
+    (
+        "list.map((d) => d.name + kinds.map((n) => Number(d[n]())).join(''))",
+        "a.txt1000000,dir0100000,link0010000,s.sock0000100",
+        None,
+    ),
+    (
+        "(() => { const d = new fs.Dirent('n', 5, 'p'); \
+         return [d.isSocket(), d.isFile(), d.name, d.parentPath, d.path]; })()",
+        "true,false,n,p,p",
+        Some("true,false,n,p,"),
+    ),
+    (
+        "fs.Dirent('n')",
+        "TypeError: Class constructor Dirent cannot be invoked without 'new'",
+        None,
+    ),
+    (
+        "inspect(list[1])",
+        "Dirent { name: 'dir', parentPath: 'd', path: 'd', [Symbol(type)]: 2 }",
+        Some("Dirent { name: 'dir', parentPath: 'd', Symbol(type): 2 }"),
+    ),
+];
+
+#[test]
+fn status_answers_and_directory_entries_are_objects_of_nodes_classes() {
+    let root = tempfile::tempdir().expect("sandbox");
+    let folder = root.path().join("d");
+    std::fs::create_dir_all(folder.join("dir")).expect("directories");
+    std::fs::write(folder.join("a.txt"), "text of a\n").expect("file");
+    std::os::unix::fs::symlink("a.txt", folder.join("link")).expect("link");
+    let _socket = std::os::unix::net::UnixListener::bind(folder.join("s.sock")).expect("socket");
+    let calls = STATUS_ROWS.map(|(call, ..)| format!("() => {call}"));
+    let source = format!(
+        "const fs = require('fs'); const {{ inspect }} = require('util'); \
+         const own = (o) => Reflect.ownKeys(o).map(String).join(); \
+         const s = fs.statSync('d/a.txt'), b = fs.statSync('d/a.txt', {{ bigint: true }}); \
+         const base = Object.getPrototypeOf(Object.getPrototypeOf(s)); \
+         const made = () => new fs.Stats(1, 0o100644, 3, 4, 5, 6, 7, 8, 9, 10, 11.5, 12.5, 13.5, 14.5); \
+         const list = fs.readdirSync('d', {{ withFileTypes: true }}).sort((x, y) => x.name < y.name ? -1 : 1); \
+         const kinds = ['isFile', 'isDirectory', 'isSymbolicLink', 'isFIFO', 'isSocket', \
+         'isBlockDevice', 'isCharacterDevice']; \
+         for (const f of [{}]) {{ try {{ console.log(String(f())); }} \
+         catch (e) {{ console.log(e.name + ': ' + e.message); }} }}",
+        calls.join(", ")
+    );
+    for target in [NodeBuiltinTarget::Node22, NodeBuiltinTarget::Node24] {
+        let mut runtime = RuntimeConfig::default();
+        runtime.execution.node_builtins = target;
+        let mut orchestrator = ExecutionOrchestrator::try_new_lab_with_runtime_config(
+            OrchestratorConfig::default(),
+            runtime,
+        )
+        .expect("a target of its own");
+        let output = run_on(
+            &mut orchestrator,
+            &source,
+            root.path(),
+            &[
+                "vm_dispatch",
+                "heap_allocate",
+                "builtin",
+                "console",
+                "fs_read",
+            ],
+        )
+        .expect("every row can be caught")
+        .0;
+        assert_eq!(output.len(), STATUS_ROWS.len());
+        for (line, (call, node22, node24)) in output.iter().zip(STATUS_ROWS) {
+            let expected = match node24 {
+                Some(other) if target == NodeBuiltinTarget::Node24 => other,
+                _ => node22,
+            };
+            assert_eq!(line, expected, "{target:?}: {call}");
+        }
+    }
+}
+
+/// `bigint` works in all three forms of a status call. The deferred `stat`,
+/// but not `lstat`, knows `throwIfNoEntry` since Node 24.
 #[test]
 fn deferred_status_calls_take_bigint_and_no_missing_file() {
     let root = tempfile::tempdir().expect("sandbox");
     std::fs::write(root.path().join("a.txt"), "text of a\n").expect("file");
-    let output = run_granting(
-        "const fs = require('fs'); const big = { bigint: true }, quiet = { throwIfNoEntry: false }; \
-         fs.stat('a.txt', big, (e, s) => { console.log(e, typeof s.size); \
-         fs.stat('missing', quiet, (e, s) => { console.log(e.code, s); \
-         fs.promises.lstat('a.txt', big).then((s) => { console.log(typeof s.size); \
-         fs.promises.stat('missing', quiet).catch((e) => console.log(e.code)); }); }); });",
-        root.path(),
-        &[
-            "vm_dispatch",
-            "heap_allocate",
-            "builtin",
-            "console",
-            "timer",
-            "fs_read",
-        ],
-    )
-    .expect("answers are delivered");
-    assert_eq!(
-        output,
-        ["null bigint", "ENOENT undefined", "bigint", "ENOENT"]
-    );
+    for (target, stat, promised) in [
+        (NodeBuiltinTarget::Node22, "ENOENT undefined", "ENOENT"),
+        (NodeBuiltinTarget::Node24, "null undefined", "undefined"),
+    ] {
+        let mut runtime = RuntimeConfig::default();
+        runtime.execution.node_builtins = target;
+        let mut orchestrator = ExecutionOrchestrator::try_new_lab_with_runtime_config(
+            OrchestratorConfig::default(),
+            runtime,
+        )
+        .expect("a target of its own");
+        let (output, _) = run_on(
+            &mut orchestrator,
+            "const fs = require('fs'); const big = { bigint: true }, quiet = { throwIfNoEntry: false }; \
+             const code = (e) => e && e.code; \
+             fs.stat('a.txt', big, (e, s) => { console.log(e, typeof s.size); \
+             fs.stat('missing', quiet, (e, s) => { console.log(code(e), s); \
+             fs.lstat('missing', quiet, (e, s) => { console.log(code(e), s); \
+             fs.promises.lstat('a.txt', big).then((s) => { console.log(typeof s.size); \
+             fs.promises.stat('missing', quiet).catch(code).then((s) => console.log(s)); }); }); }); });",
+            root.path(),
+            &[
+                "vm_dispatch",
+                "heap_allocate",
+                "builtin",
+                "console",
+                "timer",
+                "fs_read",
+            ],
+        )
+        .expect("answers are delivered");
+        assert_eq!(
+            output,
+            ["null bigint", stat, "ENOENT undefined", "bigint", promised],
+            "{target:?}"
+        );
+    }
 }
 
 #[test]

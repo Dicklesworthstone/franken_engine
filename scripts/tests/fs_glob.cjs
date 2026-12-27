@@ -11,7 +11,7 @@ const source = fs.readFileSync(path.join(__dirname,
 const install = vm.runInThisContext(source, { filename: 'fs_directory.js' });
 function factory(overrides = {}) {
   const calls = [];
-  const base = { promises: {} };
+  const base = { promises: {}, Dirent: fs.Dirent };
   for (const name of ['readdirSync', 'lstatSync', 'realpathSync']) {
     base[name] = (...args) => {
       calls.push([name, ...args]);
@@ -103,6 +103,24 @@ for (const pattern of ['**/*.js', 'packages/*', '**', 'src/*/']) {
     assert.deepEqual(rows(await collect(io.promises.glob(pattern, options)), root), rows(fs.globSync(pattern, options), root));
   });
 }
+test('typed entries name their directory below cwd as it was spelled', t => {
+  const root = fixture(t), { io } = factory();
+  const before = process.cwd();
+  t.after(() => process.chdir(before));
+  process.chdir(root);
+  fs.symlinkSync('src', 'alias');
+  const places = entries => entries.map(entry => entry.name + ' in ' + entry.parentPath).sort();
+  for (const cwd of [undefined, '.', './', './src', 'src//', 'src/../src', 'src/./deep', 'alias',
+    '../' + path.basename(root), root, root + '/', root + '//src/', '/..' + root]) {
+    for (const pattern of ['**', '*.js', '*/*.js']) {
+      const options = { cwd, withFileTypes: true };
+      const expected = places(fs.globSync(pattern, options));
+      assert.deepEqual(places(io.globSync(pattern, options)), expected, `${pattern} in ${cwd}`);
+    }
+  }
+  const root_only = { cwd: '/', withFileTypes: true, exclude: () => true };
+  assert.deepEqual(places(io.globSync('**', root_only)), places(fs.globSync('**', root_only)));
+});
 test('static prefixes do not open unrelated package or output trees', t => {
   const root = fixture(t), { io, calls } = factory();
   assert.deepEqual(io.globSync('src/*.js', { cwd: root }), ['src/a.js']);

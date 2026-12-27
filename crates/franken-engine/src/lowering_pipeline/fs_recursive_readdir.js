@@ -136,6 +136,8 @@
           }
           if (config.typed && item.path !== physical) {
             property(entry, 'parentPath', item.path);
+            // Its older name, which Node 24 dropped.
+            if (entry.path !== undefined) property(entry, 'path', item.path);
           }
           output[output.length] = config.typed ? entry : relative;
           if (descend) {

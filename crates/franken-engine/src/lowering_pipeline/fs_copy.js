@@ -20,6 +20,7 @@
   const readlink = fs.readlinkSync;
   const symlink = fs.symlinkSync;
   const chmod = fs.chmodSync;
+  const utimes = fs.utimesSync;
   const apply = Reflect.apply;
   const split = String.prototype.split;
   const slice = String.prototype.slice;
@@ -90,11 +91,11 @@
     if (mode !== undefined && (typeof mode !== 'number' || mode % 1 !== 0 || mode < 0 || mode > 7)) {
       throw invalid('options.mode');
     }
-    // FsMetadata has mtime but no atime; the descriptor opener has neither
-    // exclusive creation nor reflinks. Refuse those requests before any effect.
-    // Do not pretend to preserve metadata or silently weaken COPYFILE_EXCL.
-    if (config.preserveTimestamps || (mode !== undefined && mode !== 0)) {
-      throw error('ERR_FS_CP_UNSUPPORTED', 'Timestamp preservation and nonzero copy modes require native support');
+    // The descriptor opener has neither exclusive creation nor reflinks.
+    // Refuse those requests before any effect. Do not silently weaken
+    // COPYFILE_EXCL.
+    if (mode !== undefined && mode !== 0) {
+      throw error('ERR_FS_CP_UNSUPPORTED', 'Nonzero copy modes require native support');
     }
     return config;
   }
@@ -170,6 +171,12 @@
   function sourceLocation(source, type) {
     return type === 'link' ? absolute(realpath(parent(source)), leaf(source)) : realpath(source);
   }
+  // Two large numbers of files can be the same `Number`.
+  function sameFile(source, destination) {
+    const from = lstat(source, { bigint: true });
+    const to = lstat(destination, { bigint: true });
+    return from.ino === to.ino && from.dev === to.dev;
+  }
   function validatePair(source, destination, info, target, type) {
     const origin = sourceLocation(source, type);
     const output = futureLocation(destination);
@@ -183,12 +190,11 @@
       if (type !== 'directory' && target.isDirectory()) {
         throw error('ERR_FS_CP_NON_DIR_TO_DIR', 'Cannot copy a non-directory onto a directory', source, destination);
       }
-      // Hosts exposing exact identities can reject hard-link self-copies too.
-      // The native metadata subset currently does not. Existing leaves are
-      // unlinked before writing, so they cannot truncate the source
-      // through an unreported hard-link alias. That is not inode equivalence.
+      // A copy onto a hard link of its source. A report from before the host
+      // told identities says 0; existing leaves are unlinked before writing,
+      // so they cannot truncate the source through such an alias either.
       if (info.ino !== undefined && info.ino !== 0 && info.dev !== undefined &&
-          info.ino === target.ino && info.dev === target.dev) {
+          info.ino === target.ino && info.dev === target.dev && sameFile(origin, destination)) {
         throw error('ERR_FS_CP_EINVAL', 'Source and destination are the same file', source, destination);
       }
     }
@@ -290,7 +296,14 @@
       // rolled back after a later failure. There is no snapshot claim.
       if (target !== undefined) unlink(dst);
       if (type === 'link') symlink(link, dst);
-      else { copyRegularFile(origin, dst); chmod(dst, info.mode & 511); }
+      else {
+        copyRegularFile(origin, dst); chmod(dst, info.mode & 511);
+        if (config.preserveTimestamps) {
+          // The copy has just read the source, so its earlier times are old.
+          const times = stat(origin);
+          utimes(dst, times.atime, times.mtime);
+        }
+      }
     }
     yield* visit(sourcePath, destinationPath, source, destination, undefined, 0);
   }

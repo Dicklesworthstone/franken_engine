@@ -10729,7 +10729,6 @@ impl InterpreterCore {
                         }
                         HostObjectSlots::TextDecoder(_)
                         | HostObjectSlots::FetchHeaders(_)
-                        | HostObjectSlots::FsEntryKind(_)
                         | HostObjectSlots::TimerHandle(_)
                         // This projection follows ordinary object values;
                         // callable and exotic internals keep their IFC rules.
@@ -17188,6 +17187,8 @@ impl InterpreterCore {
                 "createWriteStream",
                 "ReadStream",
                 "WriteStream",
+                "Dirent",
+                "Stats",
                 "constants",
                 "promises",
             ],
@@ -18233,6 +18234,12 @@ impl InterpreterCore {
                         BuiltinFunctionKind::CryptoStreamSetter
                     } else {
                         BuiltinFunctionKind::CryptoStreamGetter
+                    })
+                || builtin.kind
+                    == (if setter {
+                        BuiltinFunctionKind::FsStatsDateSetter
+                    } else {
+                        BuiltinFunctionKind::FsClassMember
                     })
                 || (!setter
                     && builtin.kind == BuiltinFunctionKind::NativeTimerPromisesGetter

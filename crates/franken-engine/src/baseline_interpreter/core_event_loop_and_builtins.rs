@@ -16449,7 +16449,6 @@ impl InterpreterCore {
                         }
                         HostObjectSlots::TextDecoder(_)
                         | HostObjectSlots::FetchHeaders(_)
-                        | HostObjectSlots::FsEntryKind(_)
                         | HostObjectSlots::TimerHandle(_)
                         // Recovering identity does not inspect captured
                         // environments or an exotic object's runtime state.

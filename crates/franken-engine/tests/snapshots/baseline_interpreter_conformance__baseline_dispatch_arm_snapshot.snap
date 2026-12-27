@@ -2,8 +2,8 @@
 source: crates/franken-engine/tests/baseline_interpreter_conformance.rs
 expression: actual
 ---
-total=529
-unique=512
+total=530
+unique=513
 shared=17
 
 builtin:AggregateError
@@ -159,6 +159,7 @@ builtin:FinalizationRegistry
 builtin:Float16Array
 builtin:Float32Array
 builtin:Float64Array
+builtin:FsClass
 builtin:FsQueueMicrotask
 builtin:FunctionPrototypeApply
 builtin:FunctionPrototypeCall

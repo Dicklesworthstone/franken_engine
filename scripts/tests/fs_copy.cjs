@@ -43,6 +43,15 @@ for (const [name, implementation] of [['candidate', candidate()], ['node', fs]])
   for (const asyncMode of [false, true]) {
     const run = asyncMode ? implementation.promises.cp : implementation.cpSync;
     const label = name + (asyncMode ? ': promise' : ': sync');
+    test(label + ' keeps the times of files when asked', async t => {
+      const root = fixture(t);
+      const src = path.join(root, 'src'), dst = path.join(root, 'dst');
+      fs.utimesSync(put(src, 'a/file'), 5.25, 7.5);
+      await run(src, dst, { recursive: true, preserveTimestamps: true });
+      assert.equal(fs.statSync(path.join(dst, 'a/file')).mtimeMs, 7500);
+      await run(src, path.join(root, 'new'), { recursive: true });
+      assert(fs.statSync(path.join(root, 'new/a/file')).mtimeMs > 7500);
+    });
     test(label + ' recursively copies binary trees and directory modes', async t => {
       const root = fixture(t);
       const src = path.join(root, 'src'); const dst = path.join(root, 'nested/dst');
@@ -186,7 +195,7 @@ test('candidate: unsupported options fail before any filesystem effect', async (
   let effects = 0;
   const refuse = () => { effects++; throw Error('unexpected filesystem effect'); };
   const copy = candidate({ lstatSync: refuse, realpathSync: refuse, openSync: refuse });
-  for (const options of [{ preserveTimestamps: true }, { mode: 1 }, { mode: 2 }, { mode: 4 }, { signal: {} }, { recursive: 'true' }]) {
+  for (const options of [{ mode: 1 }, { mode: 2 }, { mode: 4 }, { signal: {} }, { recursive: 'true' }]) {
     assert.throws(() => copy.cpSync('src', 'dst', options));
     await assert.rejects(copy.promises.cp('src', 'dst', options));
   }

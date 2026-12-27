@@ -92,10 +92,9 @@ impl Observer {
                 result: FsMetaResult::Metadata(FsMetadata {
                     size: self.secret.len() as u64,
                     mode: 0o100_644,
-                    modified_millis: 0,
                     is_file: true,
-                    is_directory: false,
-                    is_symbolic_link: false,
+                    blocks: self.secret.len() as u64,
+                    ..FsMetadata::default()
                 }),
             }),
             // What goes to a descriptor is not kept: those rows ask what the
@@ -4820,6 +4819,8 @@ fn the_size_of_a_protected_file_is_protected() {
     for size in [
         "fs.statSync('secret.txt').size",
         "fs.statSync('secret.txt', { bigint: true }).size",
+        "fs.statSync('secret.txt').blocks",
+        "fs.statSync('secret.txt', { bigint: true }).blocks",
         "JSON.stringify(fs.statSync('secret.txt'))",
         "Object.values(fs.statSync('secret.txt')).join()",
         "Object.assign({}, fs.statSync('secret.txt')).size",
@@ -4848,9 +4849,61 @@ fn the_size_of_a_protected_file_is_protected() {
         assert_eq!(sent(true), ["first"], "{body}");
     }
     let shown = "const s = fs.statSync('secret.txt'); \
-                 if (s.isFile() && !s.isDirectory()) send('file ' + s.mtimeMs + ' ' + s.mode);";
+                 if (s.isFile() && !s.isDirectory()) send('file ' + s.mtimeMs + ' ' + s.mode); \
+                 send(s.mtime.getTime() + ' ' + s.nlink);";
     let shown = run(shown, Sink::Console, true, "abc", true).output;
-    assert_eq!(shown, ["file 0 33188"]);
+    assert_eq!(shown, ["file 0 33188", "0 0"]);
+}
+
+/// The first read of a date leaves it on the answer that was asked, so which
+/// one was asked shows later. What an answer or an entry holds keeps its label.
+#[test]
+fn stats_and_directory_entries_keep_the_labels_of_what_they_hold() {
+    let steered = [
+        (
+            "date read",
+            "const t = [0, 1].map(() => new fs.Stats()); t[b].mtime; \
+             if (Object.hasOwn(t[1], 'mtime')) emit(i);",
+        ),
+        (
+            "date set",
+            "const t = [0, 1].map(() => new fs.Stats()); t[b].mtime = 5; \
+             if (Object.hasOwn(t[1], 'mtime')) emit(i);",
+        ),
+        (
+            "mode",
+            "if (new fs.Stats(1, [0o100644, 0o040755][b]).isDirectory()) emit(i);",
+        ),
+        (
+            "mode, assigned",
+            "const t = new fs.Stats(); t.mode = [0o100644, 0o040755][b]; if (t.isDirectory()) emit(i);",
+        ),
+        (
+            "entry type",
+            "if (new fs.Dirent('n', 1 + b, 'd').isDirectory()) emit(i);",
+        ),
+    ]
+    .map(|(name, body)| (name, format!("{COMMONJS} {body}")));
+    check(
+        &steered
+            .each_ref()
+            .map(|(name, body)| (*name, body.as_str())),
+        true,
+    );
+    let copied = [
+        ("Stats", "send(new fs.Stats(S).dev);"),
+        ("Dirent, name", "send(new fs.Dirent(S, 1, 'd').name);"),
+        ("Dirent, path", "send(new fs.Dirent('n', 1, S).parentPath);"),
+        (
+            "Dirent, path, older",
+            "send(new fs.Dirent('n', 1, S).path);",
+        ),
+    ]
+    .map(|(name, body)| (name, format!("{COMMONJS} {body}")));
+    check(
+        &copied.each_ref().map(|(name, body)| (*name, body.as_str())),
+        false,
+    );
 }
 
 /// `Object.assign` returns its target whatever it copied there, and a step of

@@ -16338,6 +16338,9 @@ impl InterpreterCore {
                 self.timer_clear_from_value(&handle_val, witness_tag, operation, ifc_label)
             }
 
+            // `fs.Stats` and `fs.Dirent`, for the module that exports them.
+            "builtin:FsClass" => self.fs_class_value(args),
+
             "builtin:QueueMicrotask" | "builtin:FsQueueMicrotask" => {
                 // queueMicrotask(cb) — enqueue a plain microtask (bd-suwvw).
                 // Public `builtin:QueueMicrotask` uses the receiver-placeholder

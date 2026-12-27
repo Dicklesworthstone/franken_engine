@@ -108,7 +108,7 @@ fn shallow_dirent_parents_preserve_lexical_strings_and_buffer_identity() {
         let (lines, _) = run(
             "const fs=require('node:fs'); const opts={withFileTypes:true}; \
              const entries=fs.readdirSync('./tree//',opts); const first=entries[0]; \
-             console.log(first.name,first.parentPath,typeof first.path,Object.keys(first).join('|')); \
+             console.log(first.name,first.parentPath,first.path,Object.keys(first).join('|')); \
              first.parentPath='edited'; console.log(first.parentPath,entries[1].parentPath); \
              const path=Buffer.from('tree'); \
              fs.promises.readdir(path,opts).then(rows=>{ \
@@ -123,7 +123,7 @@ fn shallow_dirent_parents_preserve_lexical_strings_and_buffer_identity() {
         assert_eq!(
             lines,
             [
-                "a ./tree// undefined name|parentPath",
+                "a ./tree// ./tree// name|parentPath|path",
                 "edited ./tree//",
                 "3 true true"
             ]
@@ -194,13 +194,13 @@ fn recursive_listing_keeps_snapshot_order_and_lexical_aliases_in_both_promise_fo
             "const fs=require('node:fs'); \
              console.log(fs.readdirSync('tree').join('|')); \
              const dir=fs.opendirSync('./tree'); const entry=dir.readSync(); dir.closeSync(); \
-             console.log(dir.path,entry.parentPath,typeof entry.path); \
+             console.log(dir.path,entry.parentPath,entry.path); \
              fs.promises.readdir('tree',{recursive:true}).then(names=>{ \
                console.log(names.join('|')); \
                return fs.promises.readdir('tree',{recursive:true,withFileTypes:true}); \
              }).then(entries=>{ \
                console.log(entries.map(e=>e.parentPath+'/'+e.name).join('|')); \
-               console.log(entries[1].isSymbolicLink(),typeof entries[1].path); \
+               console.log(entries[1].isSymbolicLink(),entries.every(e=>e.path===e.parentPath)); \
              });",
             root.path(),
             &["fs_read"],
@@ -212,10 +212,10 @@ fn recursive_listing_keeps_snapshot_order_and_lexical_aliases_in_both_promise_fo
             lines,
             [
                 "a|alias|b|top.txt",
-                "./tree ./tree undefined",
+                "./tree ./tree ./tree",
                 "a|alias|b|top.txt|a/deep|alias/deep|b/beta.json|a/deep/alpha.json|alias/deep/alpha.json",
                 "tree/a|tree/alias|tree/b|tree/top.txt|tree/a/deep|tree/alias/deep|tree/b/beta.json|tree/a/deep/alpha.json|tree/alias/deep/alpha.json",
-                "true undefined"
+                "true true"
             ]
         );
         // Two shallow listings and six directories per recursive scan.

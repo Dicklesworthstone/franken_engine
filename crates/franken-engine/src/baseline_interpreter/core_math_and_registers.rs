@@ -5604,7 +5604,6 @@ impl InterpreterCore {
                 as u64)
                 .saturating_add(Self::estimate_js_string_bytes(&decoder.encoding)),
             HostObjectSlots::IntlResolved(_) => std::mem::size_of::<ObjectId>() as u64,
-            HostObjectSlots::FsEntryKind(_) => std::mem::size_of::<FsEntryKindSlots>() as u64,
             HostObjectSlots::TimerHandle(_) => std::mem::size_of::<u32>() as u64,
             HostObjectSlots::TimersPromisesInterval(interval) => {
                 (std::mem::size_of::<TimersPromisesIntervalSlots>() as u64)
@@ -10097,6 +10096,9 @@ impl InterpreterCore {
         if let Some(value) = prepared_time {
             return self.temporal_object(value, Some(prototype));
         }
+        if let Some(class) = standard_name.and_then(fs_classes::class) {
+            return self.construct_fs_class(class, args, prototype);
+        }
         // ES2025 27.1.3.1: abstract unless NewTarget is a subclass, whose
         // instance is an ordinary object from NewTarget's prototype.
         if standard_name == Some("Iterator") {
@@ -12182,6 +12184,13 @@ impl InterpreterCore {
             let parent = self.ensure_builtin_prototype(class.parent.unwrap_or("Object"))?;
             let prototype = self.alloc_object_with_prototype(Some(parent))?;
             self.install_key_prototype(class, prototype)?;
+            self.mutate_builtin_prototypes(|bp| {
+                bp.insert(canonical.to_string(), prototype);
+            });
+            return Ok(prototype);
+        }
+        if let Some(class) = fs_classes::class(canonical) {
+            let prototype = self.new_fs_class_prototype(class)?;
             self.mutate_builtin_prototypes(|bp| {
                 bp.insert(canonical.to_string(), prototype);
             });
@@ -14909,6 +14918,7 @@ impl InterpreterCore {
             .chain(FUNCTION_KIND_INTRINSICS)
             .chain(temporal::CLASSES.iter().map(|class| class.name))
             .chain(crypto_keys::CLASSES.iter().map(|class| class.name))
+            .chain(fs_classes::CLASSES.iter().map(|class| class.name))
             .chain(crypto_streams::class_names())
             .find(|name| *name == &*builtin.module_specifier)
             .ok_or_else(|| InterpreterError::TypeError {
@@ -15104,6 +15114,7 @@ impl InterpreterCore {
                 _ => temporal::class(name)
                     .map(|class| class.length)
                     .or_else(|| crypto_keys::class(name).map(|class| class.length))
+                    .or_else(|| fs_classes::class(name).map(|class| class.length))
                     .or_else(|| crypto_streams::class(name).map(|class| class.length))
                     .unwrap_or(1),
             }),
@@ -15311,10 +15322,12 @@ impl InterpreterCore {
                 "TypeError",
                 "Constructor Iterator requires 'new'".to_string(),
             )),
-            name if crypto_keys::class(name).is_some() => Err(self.throw_js_error(
-                "TypeError",
-                format!("Class constructor {name} cannot be invoked without 'new'"),
-            )),
+            name if crypto_keys::class(name).is_some() || fs_classes::class(name).is_some() => {
+                Err(self.throw_js_error(
+                    "TypeError",
+                    format!("Class constructor {name} cannot be invoked without 'new'"),
+                ))
+            }
             name if crypto_streams::class(name).is_some() => {
                 self.construct_crypto_class(module, name, args)
             }

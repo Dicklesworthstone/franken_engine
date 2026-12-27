@@ -3,29 +3,33 @@
   // MIME records and their ordered parameters share util's existing loader.
   // Specification-based parsing retains Node's parameter recovery behavior.
   // No I/O, ambient module loading, or additional execution budget is used.
-  const apply = Reflect.apply;
   const define = Object.defineProperty;
   const create = Object.create;
   const setPrototype = Object.setPrototypeOf;
   const getPrototype = Object.getPrototypeOf;
-  const slice = String.prototype.slice;
-  const lower = String.prototype.toLowerCase;
-  const join = Array.prototype.join;
+  // Capture Function.prototype.call through an existing protected global.
+  // Binding the receiver once avoids an argument array for each map access.
+  const call = Reflect.apply.call;
+  const textPart = call.bind(String.prototype.slice);
+  const indexOf = call.bind(String.prototype.indexOf);
+  const replaceAll = call.bind(String.prototype.replaceAll);
+  const asciiLower = call.bind(String.prototype.toLowerCase);
+  const join = call.bind(Array.prototype.join);
   const Maps = Map;
-  const mapGet = Map.prototype.get;
-  const mapHas = Map.prototype.has;
-  const mapSet = Map.prototype.set;
-  const mapDelete = Map.prototype.delete;
-  const mapEntries = Map.prototype.entries;
-  const mapKeys = Map.prototype.keys;
-  const mapValues = Map.prototype.values;
-  const mapNext = getPrototype(apply(mapEntries, new Maps(), [])).next;
+  const mapGet = call.bind(Map.prototype.get);
+  const mapHas = call.bind(Map.prototype.has);
+  const mapSet = call.bind(Map.prototype.set);
+  const mapDelete = call.bind(Map.prototype.delete);
+  const mapEntries = call.bind(Map.prototype.entries);
+  const mapKeys = call.bind(Map.prototype.keys);
+  const mapValues = call.bind(Map.prototype.values);
+  const mapNext = call.bind(getPrototype(mapEntries(new Maps())).next);
   const Weak = WeakMap;
-  const weakGet = WeakMap.prototype.get;
-  const weakSet = WeakMap.prototype.set;
+  const weakGet = call.bind(WeakMap.prototype.get);
+  const weakSet = call.bind(WeakMap.prototype.set);
   const Type = TypeError;
   const iterator = Symbol.iterator;
-  let mimeStates, parameterStates, nodeMajor;
+  let mimeStates, parameterStates, nodeMajor, foldNames;
 
   function property(object, key, value) {
     const descriptor = create(null);
@@ -33,25 +37,22 @@
     define(object, key, descriptor);
   }
   function parts() { return setPrototype([], null); }
-  function textPart(text, start, end) { return apply(slice, text, [start, end]); }
-  function asciiLower(text) { return apply(lower, text, []); }
-  function whitespace(ch) { return ch === ' ' || ch === '\t' || ch === '\r' || ch === '\n'; }
-  function token(ch) {
-    return (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') ||
-      (ch >= '0' && ch <= '9') || ch === '!' || ch === '#' || ch === '$' ||
-      ch === '%' || ch === '&' || ch === "'" || ch === '*' || ch === '+' ||
-      ch === '-' || ch === '.' || ch === '^' || ch === '_' || ch === '`' ||
-      ch === '|' || ch === '~';
+  function find(text, character, from, end) {
+    const at = indexOf(text, character, from);
+    return at < 0 ? end : at;
   }
+  function whitespace(ch) { return ch === ' ' || ch === '\t' || ch === '\r' || ch === '\n'; }
+  // Keep validation independent of the caller's RegExp match state.
+  const tokenChar = String.prototype.includes.bind(
+    "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789!#$%&'*+-.^_\x60|~");
   function validToken(text) {
-    if (text.length === 0) return false;
-    for (let i = 0; i < text.length; i++) if (!token(text[i])) return false;
-    return true;
+    for (let i = 0; i < text.length; i++) if (!tokenChar(text[i])) return false;
+    return text.length !== 0;
   }
   function validValue(text) {
     for (let i = 0; i < text.length; i++) {
       const ch = text[i];
-      if (ch !== '\t' && !(ch >= ' ' && ch <= '~') && !(ch >= '\x80' && ch <= '\xff')) return false;
+      if (ch < ' ' ? ch !== '\t' : ch === '\x7f' || ch > '\xff') return false;
     }
     return true;
   }
@@ -61,27 +62,32 @@
     return error;
   }
   function mimeState(object) {
-    const state = mimeStates === undefined ? undefined : apply(weakGet, mimeStates, [object]);
+    const state = mimeStates === undefined ? undefined : weakGet(mimeStates, object);
     if (state === undefined) throw new Type('Invalid MIMEType receiver');
     return state;
   }
   function parameterState(object) {
-    const state = parameterStates === undefined ? undefined : apply(weakGet, parameterStates, [object]);
+    const state = parameterStates === undefined ? undefined : weakGet(parameterStates, object);
     if (state === undefined) throw new Type('Invalid MIMEParams receiver');
     return state;
   }
   function lookupKey(name) {
-    if (nodeMajor < 24) return name;
+    if (!foldNames) return name;
     const text = `${name}`;
     // Only ASCII tokens enter the map. Unicode lowercasing could otherwise
     // turn an invalid name such as the Kelvin sign into an existing key.
     return validToken(text) ? asciiLower(text) : text;
   }
+  // String search values ordinarily consult String.prototype[Symbol.replace].
+  // A private key with no prototype cannot acquire a guest replacement hook.
+  const slashKey = create(null), quoteKey = create(null);
+  slashKey.toString = () => '\\';
+  quoteKey.toString = () => '"';
   function parametersString(map) {
     const output = parts();
-    const entries = apply(mapEntries, map, []);
+    const entries = mapEntries(map);
     for (;;) {
-      const item = apply(mapNext, entries, []);
+      const item = mapNext(entries);
       if (item.done) break;
       const name = item.value[0], value = item.value[1];
       if (output.length !== 0) output[output.length] = ';';
@@ -89,52 +95,47 @@
       if (validToken(value)) output[output.length] = value;
       else {
         output[output.length] = '"';
-        let start = 0;
-        for (let i = 0; i < value.length; i++) {
-          if (value[i] === '"' || value[i] === '\\') {
-            output[output.length] = textPart(value, start, i);
-            output[output.length] = '\\';
-            start = i;
-          }
-        }
-        output[output.length] = textPart(value, start, value.length);
+        const escaped = indexOf(value, '\\') < 0 ? value : replaceAll(value, slashKey, '\\\\');
+        output[output.length] = indexOf(escaped, '"') < 0 ? escaped : replaceAll(escaped, quoteKey, '\\"');
         output[output.length] = '"';
       }
     }
-    return apply(join, output, ['']);
+    return join(output, '');
   }
   class MIMEParams {
     constructor() {
       if (parameterStates === undefined) {
         nodeMajor = __franken_node_major();
+        // Current 24 and 26 fold names. The 25.x host retains raw keys.
+        foldNames = nodeMajor === 24 || nodeMajor >= 26;
         parameterStates = new Weak();
       }
-      apply(weakSet, parameterStates, [this, new Maps()]);
+      weakSet(parameterStates, this, new Maps());
     }
-    delete(name) { const map = parameterState(this); apply(mapDelete, map, [lookupKey(name)]); }
+    delete(name) { mapDelete(parameterState(this), lookupKey(name)); }
     get(name) {
       const map = parameterState(this);
-      const value = apply(mapGet, map, [lookupKey(name)]);
+      const value = mapGet(map, lookupKey(name));
       return value === undefined ? null : value;
     }
-    has(name) { return apply(mapHas, parameterState(this), [lookupKey(name)]); }
+    has(name) { return mapHas(parameterState(this), lookupKey(name)); }
     set(name, value) {
       const map = parameterState(this), key = `${name}`, text = `${value}`;
       if (!validToken(key)) throw syntax('parameter name');
       if (!validValue(text)) throw syntax('parameter value');
-      apply(mapSet, map, [nodeMajor >= 24 ? asciiLower(key) : key, text]);
+      mapSet(map, foldNames ? asciiLower(key) : key, text);
     }
     *entries() {
-      const iterator = apply(mapEntries, parameterState(this), []);
-      for (;;) { const item = apply(mapNext, iterator, []); if (item.done) return; yield item.value; }
+      const iterator = mapEntries(parameterState(this));
+      for (;;) { const item = mapNext(iterator); if (item.done) return; yield item.value; }
     }
     *keys() {
-      const iterator = apply(mapKeys, parameterState(this), []);
-      for (;;) { const item = apply(mapNext, iterator, []); if (item.done) return; yield item.value; }
+      const iterator = mapKeys(parameterState(this));
+      for (;;) { const item = mapNext(iterator); if (item.done) return; yield item.value; }
     }
     *values() {
-      const iterator = apply(mapValues, parameterState(this), []);
-      for (;;) { const item = apply(mapNext, iterator, []); if (item.done) return; yield item.value; }
+      const iterator = mapValues(parameterState(this));
+      for (;;) { const item = mapNext(iterator); if (item.done) return; yield item.value; }
     }
     toString() { return parametersString(parameterState(this)); }
   }
@@ -144,12 +145,11 @@
   function parse(input) {
     let start = 0, end = input.length;
     while (start < end && whitespace(input[start])) start++;
-    let position = start;
-    while (position < end && input[position] !== '/') position++;
+    let position = find(input, '/', start, end);
     const type = textPart(input, start, position);
     if (position === end || !validToken(type)) throw syntax('type');
     start = ++position;
-    while (position < end && input[position] !== ';') position++;
+    position = find(input, ';', start, end);
     let subtypeEnd = position;
     while (subtypeEnd > start && whitespace(input[subtypeEnd - 1])) subtypeEnd--;
     const subtype = textPart(input, start, subtypeEnd);
@@ -158,42 +158,50 @@
     if (nodeMajor >= 26) {
       while (end > position && whitespace(input[end - 1])) end--;
     }
+    // Keep each delimiter cursor until parsing passes it. Repeated
+    // malformed names and quotes without escapes share the same lookahead.
+    let equals = -1, semi = position, quote = -1, escape = -1;
     while (position < end) {
       position++; // The semicolon at the end of the preceding component.
       while (position < end && whitespace(input[position])) position++;
       start = position;
-      while (position < end && input[position] !== ';' && input[position] !== '=') position++;
-      const rawName = textPart(input, start, position);
+      if (equals < start) equals = find(input, '=', start, end);
+      if (equals === end) break;
+      if (semi < start) semi = find(input, ';', start, end);
+      if (semi < equals) { position = semi; continue; }
+      const rawName = textPart(input, start, equals);
+      position = equals + 1;
       if (position === end) break;
-      if (input[position] === ';') continue;
-      if (++position === end) break;
       let value;
       if (input[position] === '"') {
         start = ++position;
         let fragments;
-        while (position < end && input[position] !== '"') {
-          if (input[position] === '\\') {
-            if (fragments === undefined) fragments = parts();
-            fragments[fragments.length] = textPart(input, start, position);
-            position++;
-            if (position === end) { start = position - 1; break; }
-            // A quoted pair contributes exactly the escaped code unit.
-            fragments[fragments.length] = input[position++]; start = position;
-          } else position++;
+        while (position < end) {
+          if (quote < position) quote = find(input, '"', position, end);
+          if (escape < position) escape = find(input, '\\', position, end);
+          if (quote <= escape) { position = quote; break; }
+          if (escape + 1 === end) { position = end; break; }
+          if (fragments === undefined) fragments = parts();
+          fragments[fragments.length] = textPart(input, start, escape);
+          // Keep the escaped unit in the next span, even for an escaped
+          // quote. Resume searching one unit beyond it.
+          start = escape + 1;
+          position = start + 1;
         }
         value = textPart(input, start, position);
         if (fragments !== undefined) {
-          fragments[fragments.length] = value; value = apply(join, fragments, ['']);
+          fragments[fragments.length] = value; value = join(fragments, '');
         }
         if (position < end) position++;
         // The current 26.x parser discards junk after the closing quote.
         // Earlier profiles resume after a single separator character.
         if (nodeMajor >= 26) {
-          while (position < end && input[position] !== ';') position++;
+          if (semi < position) semi = find(input, ';', position, end);
+          position = semi;
         }
       } else {
         start = position;
-        while (position < end && input[position] !== ';') position++;
+        position = semi;
         let valueEnd = position;
         while (valueEnd > start && whitespace(input[valueEnd - 1])) valueEnd--;
         value = textPart(input, start, valueEnd);
@@ -201,7 +209,7 @@
       }
       if (validToken(rawName) && validValue(value)) {
         const name = asciiLower(rawName);
-        if (!apply(mapHas, map, [name])) apply(mapSet, map, [name, value]);
+        if (!mapHas(map, name)) mapSet(map, name, value);
       }
     }
     return { type: asciiLower(type), subtype: asciiLower(subtype), params: params };
@@ -210,7 +218,7 @@
     constructor(input) {
       const state = parse(`${input}`);
       if (mimeStates === undefined) mimeStates = new Weak();
-      apply(weakSet, mimeStates, [this, state]);
+      weakSet(mimeStates, this, state);
     }
     get type() { return mimeState(this).type; }
     set type(value) {

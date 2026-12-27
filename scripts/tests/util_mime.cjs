@@ -204,7 +204,7 @@ test('seeded mutation sequences compare every published state', () => {
     }
   }
 });
-test('large escaped parameters roundtrip without regex, recursion or whole-prefix rescanning', () => {
+test('large escaped parameters roundtrip with literal escapes and no recursion', () => {
   const value='a\\"b '.repeat(16384);const a=new candidate.MIMEType('x/y'),b=new reference.MIMEType('x/y');
   a.params.set('payload',value);b.params.set('payload',value);
   assert.equal(String(a),String(b));assert.equal(new candidate.MIMEType(String(a)).params.get('payload'),value);
@@ -213,12 +213,59 @@ test('many parameters retain order and duplicate admission is first-wins', () =>
   let input='application/json';for(let i=0;i<4096;i++)input+=';k'+i+'=v'+i;
   input+=';k0=ignored';compare(input);
 });
+test('delimiter lookahead stays linear across malformed and quoted parameters', () => {
+  // Count the spans searched, including unsuccessful lookups. A fresh
+  // scan for a missing escape or equals sign at each separator is quadratic.
+  const context = vm.createContext({ __franken_node_major: () => major });
+  vm.runInContext(`
+    globalThis.units = 0;
+    const search = String.prototype.indexOf;
+    String.prototype.indexOf = function (needle, start = 0) {
+      const at = Reflect.apply(search, this, [needle, start]);
+      units += (at === -1 ? this.length : at + needle.length) - start;
+      return at;
+    };`, context);
+  const api = vm.runInContext('(' + source + ')({})', context);
+  for (const n of [64, 1024, 4096]) {
+    for (const text of [
+      'text/plain;' + 'missing;'.repeat(n) + 'key=found',
+      'text/plain;' + 'bad;key="a;b";'.repeat(n) + 'end=ok',
+      'text/plain;a="' + '\\x'.repeat(n) + '";b="tail\\',
+      'text/plain;a="' + '\\"'.repeat(n) + '";q=z',
+    ]) {
+      context.units = 0;
+      assert.deepEqual(plain(record(api, text)), record(reference, text));
+      assert.ok(context.units <= 6 * text.length, 'searched ' + context.units + ' units for ' + text.length);
+    }
+  }
+});
+test('an escaped delimiter does not hide a later quoted field or a closing separator', () => {
+  for (const text of [
+    'x/y;p="a\\;b";q="c\\"d";r=last',
+    'x/y;p="a=b;c";missing;q="end\\\\";r=last',
+    'x/y;a="x"ab=c;z="\\\\;\\x";w=tail',
+    'x/y;a="\\\ud800";b="\\😀";c=ok',
+    'x/y;a="a\\\n";bad;ok=last',
+  ]) compare(text);
+});
 test('caller replacements cannot alter internal MIME serialization', () => {
   const m=new candidate.MIMEType('x/y;a="v v"');
   m.params.toString=()=>{throw new Error('not canonical');};
   m.params[Symbol.iterator]=()=>{throw new Error('not canonical');};
   assert.equal(String(m),'x/y;a="v v"');
 });
+test('parsing, setting and serializing parameters preserve the caller’s last match', () => {
+  const {context} = load();
+  const result = vm.runInContext(String.raw`
+    /(sentinel)/.exec('before sentinel after');
+    const mime = new api.MIMEType('text/plain;title="a b";bad name=drop');
+    mime.params.set('title', 'c; "d"');
+    [mime.toString(), RegExp.input, RegExp.lastMatch, RegExp.$1];`, context);
+  assert.deepEqual(plain(result), [
+    'text/plain;title="c; \\"d\\""', 'before sentinel after', 'sentinel', 'sentinel',
+  ]);
+});
+
 test('captured collection and string methods survive later public replacements', () => {
   const {context}=load();
   const result=vm.runInContext(`
@@ -228,8 +275,15 @@ test('captured collection and string methods survive later public replacements',
     Map.prototype.delete=stop;Map.prototype.entries=stop;
     WeakMap.prototype.get=stop;WeakMap.prototype.set=stop;
     String.prototype.slice=stop;String.prototype.toLowerCase=stop;
+    String.prototype.includes=stop;
+    String.prototype.indexOf=stop;String.prototype.replaceAll=stop;
+    String.prototype[Symbol.replace]=stop;Object.prototype[Symbol.replace]=stop;
+    RegExp.prototype.exec=stop;RegExp.prototype.test=stop;
     Array.prototype.join=stop;
     mime.params.set('c','d');mime.params.delete('a');mime.type='APPLICATION';
+    const other=new api.MIMEType('X/Y;profile="x;y"');
+    other.params.set('another', 'a "b"');
+    if(other.toString()!=='x/y;profile="x;y";another="a \\\\"b\\\\""') throw Error('bad quoting');
     mime.toString();`,context);
   assert.equal(result,'application/html;c=d');
 });
@@ -267,7 +321,7 @@ test('omitted and non-string lookup keys follow the recorded profile', () => {
     const p=new api.MIMEParams();p.set('undefined','u');p.set('null','n');p.set('5','v');
     const reason = new Error('key');
     const throwing = { toString() { throw reason; } };
-    if (major < 24) {
+    if (major < 24 || major === 25) {
       for (const key of [undefined, null, 5, Symbol('x'), throwing]) {
         assert.equal(p.get(key),null);assert.equal(p.has(key),false);assert.equal(p.delete(key),undefined);
       }

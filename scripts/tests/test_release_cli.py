@@ -147,6 +147,38 @@ console.log(results.join(','));
 """
         self.check_default_budget_replay(source, "true,true,false,false,false,true")
 
+    def test_mime_batch_at_default_budget_and_replay(self):
+        source = """const {MIMEType}=require('node:util');
+const headers=[];
+for (let i=0;i<32;i++) {
+  const mime=new MIMEType('Application/Problem+JSON; Charset=UTF-8; profile="urn:api;v=' + i + '"; charset=ignored');
+  mime.params.set('title','item "'+i+'"');
+  headers.push(mime.toString());
+}
+console.log(headers.length,headers[0],headers[31]);
+"""
+        first = r'application/problem+json;charset=UTF-8;profile="urn:api;v=0";title="item \"0\""'
+        last = r'application/problem+json;charset=UTF-8;profile="urn:api;v=31";title="item \"31\""'
+        self.check_default_budget_replay(source, f"32 {first} {last}")
+
+    def test_mime_recovery_and_live_keys_by_target(self):
+        source = r"""const {MIMEType}=require('node:util');
+const mime=new MIMEType('X/Y;A="one" junk=old;z="a;b";a=ignored');
+const p=mime.params;
+const iter=p.keys();
+const start=iter.next().value;
+p.set('A','two');
+p.delete('z');
+p.set('q','a"b\\c');
+try { p.set('q','bad\nline'); } catch (e) { if(e.code!=='ERR_INVALID_MIME_SYNTAX')throw e; }
+console.log(start,[...iter].join(','),p.get('a'),p.get('A'),String(mime));
+"""
+        self.check_default_budget_replay(source, {
+            "node22": r'a junk,A,q one two x/y;a=one;junk=old;A=two;q="a\"b\\c"',
+            "node24": r'a junk,q two two x/y;a=two;junk=old;q="a\"b\\c"',
+            "node26": r'a q two two x/y;a=two;q="a\"b\\c"',
+        })
+
     def test_short_buffer_records_at_default_budget_and_replay(self):
         # A continuation byte in the delimiter would complete the truncated
         # record if a validator looked past the end of the supplied view.

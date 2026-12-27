@@ -19,8 +19,8 @@
 //! through `globalThis` instead. `inspect`, `format` and the internal type
 //! tag behind `types` are HostCalls on the console formatter and the
 //! engine's own object model: builtin:UtilInspect, builtin:UtilFormat and
-//! builtin:UtilTypeTag. Everything else is ordinary JavaScript over the
-//! engine's builtins, so labels and authority work as for user code.
+//! builtin:UtilTypeTag. MIME records share the metered Fetch parser and
+//! serializer. Public parameter objects and iterators use the same live Map.
 //! Omitted `parseArgs` arguments use private process-argument hostcalls:
 //! reading them requires the embedder's explicit process-shape grant at
 //! invocation, never at module initialization or when `args` is supplied.
@@ -223,6 +223,9 @@ pub(super) fn intrinsic_capability(name: &str) -> Option<&'static str> {
         "%StreamPreserveChunks" => Some("builtin:StreamPreserveChunks"),
         "%StreamDeferIdleEof" => Some("builtin:StreamDeferIdleEof"),
         "%NodeBuiltinMajor" => Some("builtin:NodeBuiltinMajor"),
+        "%NodeMimeParse" => Some("builtin:NodeMimeParse"),
+        "%NodeMimeParameterError" => Some("builtin:NodeMimeParameterError"),
+        "%NodeMimeParametersString" => Some("builtin:NodeMimeParametersString"),
         "%StreamReadPrefix" => Some("builtin:StreamReadPrefix"),
         "%StreamTextTail" => Some("builtin:StringPrototypeSlice"),
         "%StreamPlainTextSlice" => Some("builtin:StreamPlainTextSlice"),
@@ -435,6 +438,15 @@ const STREAM_PLACEHOLDERS: [(&str, &str); 8] = [
 
 // These are canonical private dependencies, not ambient require or host I/O.
 const PROFILE_PLACEHOLDERS: [(&str, &str); 1] = [("__franken_node_major", "%NodeBuiltinMajor")];
+
+const MIME_PLACEHOLDERS: [(&str, &str); 3] = [
+    ("__franken_mime_parse", "%NodeMimeParse"),
+    ("__franken_mime_parameter_error", "%NodeMimeParameterError"),
+    (
+        "__franken_mime_parameters_string",
+        "%NodeMimeParametersString",
+    ),
+];
 
 const READLINE_PLACEHOLDERS: [(&str, &str); 2] = [
     ("__franken_readline_events", EVENTS_MODULE_BINDING),
@@ -2252,6 +2264,7 @@ impl Walk for ModuleRenamer {
                 .chain(TIMERS_PLACEHOLDERS.iter())
                 .chain(STREAM_PLACEHOLDERS.iter())
                 .chain(PROFILE_PLACEHOLDERS.iter())
+                .chain(MIME_PLACEHOLDERS.iter())
                 .chain(READLINE_PLACEHOLDERS.iter())
                 .chain(BUFFER_PLACEHOLDERS.iter())
                 .chain(WEB_STREAMS_PLACEHOLDERS.iter())

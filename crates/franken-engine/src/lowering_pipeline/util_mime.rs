@@ -63,7 +63,7 @@ pub(super) fn compose(tree: &mut SyntaxTree, bindings: &BTreeSet<String>) -> Out
         let original = declarator.initializer.take().ok_or_else(super::invalid)?;
         declarator.initializer = Some(Expression::Call {
             callee: Box::new(installer),
-            arguments: vec![original],
+            arguments: vec![original, Expression::BooleanLiteral(true)],
             span: Some(declarator.span),
             diagnostic_site: Default::default(),
         });
@@ -74,7 +74,10 @@ pub(super) fn compose(tree: &mut SyntaxTree, bindings: &BTreeSet<String>) -> Out
 
 #[cfg(test)]
 mod tests {
-    use super::super::super::{rewrite_module_objects, rewrite_util_requires, tests::free_names};
+    use super::super::super::{
+        MIME_PLACEHOLDERS, intrinsic_capability, rewrite_module_objects, rewrite_util_requires,
+        tests::free_names,
+    };
     use super::*;
     use crate::ast::ParseGoal;
     use crate::parser::{CanonicalEs2020Parser, ParserOptions, ParserSource};
@@ -99,16 +102,24 @@ mod tests {
         let globals: BTreeSet<String> = GLOBALS.iter().map(|name| (*name).into()).collect();
         let mut names = globals.clone();
         names.insert("__franken_node_major".into());
+        let mut protected =
+            BTreeSet::<String>::from(["globalThis".into(), "%NodeBuiltinMajor".into()]);
+        for (placeholder, intrinsic) in MIME_PLACEHOLDERS {
+            names.insert(placeholder.into());
+            protected.insert(intrinsic.into());
+            assert_eq!(intrinsic_capability(placeholder), None);
+            assert_eq!(
+                intrinsic_capability(intrinsic),
+                Some(format!("builtin:{}", &intrinsic[1..]).as_str())
+            );
+        }
         assert_eq!(free_names(&mut source), names);
         ModuleRenamer {
             through_global_object: globals,
         }
         .expression(&mut source)
         .unwrap();
-        assert_eq!(
-            free_names(&mut source),
-            BTreeSet::from(["globalThis".into(), "%NodeBuiltinMajor".into()])
-        );
+        assert_eq!(free_names(&mut source), protected);
         assert_eq!(INSTALLER.expression().unwrap(), pristine);
     }
 

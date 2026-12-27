@@ -1,8 +1,8 @@
-(function installMIME(util) {
+(function installMIME(util, native) {
   'use strict';
   // MIME records and their ordered parameters share util's existing loader.
   // Specification-based parsing retains Node's parameter recovery behavior.
-  // No I/O, ambient module loading, or additional execution budget is used.
+  // Only the engine loader supplies the private, metered native operations.
   const define = Object.defineProperty;
   const create = Object.create;
   const setPrototype = Object.setPrototypeOf;
@@ -84,6 +84,7 @@
   slashKey.toString = () => '\\';
   quoteKey.toString = () => '"';
   function parametersString(map) {
+    if (native) return __franken_mime_parameters_string(map);
     const output = parts();
     const entries = mapEntries(map);
     for (;;) {
@@ -102,16 +103,17 @@
     }
     return join(output, '');
   }
-  class MIMEParams {
-    constructor() {
-      if (parameterStates === undefined) {
-        nodeMajor = __franken_node_major();
-        // Current 24 and 26 fold names. The 25.x host retains raw keys.
-        foldNames = nodeMajor === 24 || nodeMajor >= 26;
-        parameterStates = new Weak();
-      }
-      weakSet(parameterStates, this, new Maps());
+  function registerParameters(params, map) {
+    if (parameterStates === undefined) {
+      nodeMajor = __franken_node_major();
+      // Current 24 and 26 fold names. The 25.x host retains raw keys.
+      foldNames = nodeMajor === 24 || nodeMajor >= 26;
+      parameterStates = new Weak();
     }
+    weakSet(parameterStates, params, map);
+  }
+  class MIMEParams {
+    constructor() { registerParameters(this, new Maps()); }
     delete(name) { mapDelete(parameterState(this), lookupKey(name)); }
     get(name) {
       const map = parameterState(this);
@@ -121,8 +123,13 @@
     has(name) { return mapHas(parameterState(this), lookupKey(name)); }
     set(name, value) {
       const map = parameterState(this), key = `${name}`, text = `${value}`;
-      if (!validToken(key)) throw syntax('parameter name');
-      if (!validValue(text)) throw syntax('parameter value');
+      if (native) {
+        const error = __franken_mime_parameter_error(key, text);
+        if (error !== null) throw syntax(error);
+      } else {
+        if (!validToken(key)) throw syntax('parameter name');
+        if (!validValue(text)) throw syntax('parameter value');
+      }
       mapSet(map, foldNames ? asciiLower(key) : key, text);
     }
     *entries() {
@@ -143,6 +150,18 @@
   property(MIMEParams.prototype, 'toJSON', MIMEParams.prototype.toString);
 
   function parse(input) {
+    if (native) {
+      const state = __franken_mime_parse(input);
+      // The parser builds the ordered map once. Keep the public wrapper
+      // and the live iterator identity across every subsequent mutation.
+      if (state !== undefined) {
+        const params = create(MIMEParams.prototype);
+        registerParameters(params, state.params);
+        state.params = params;
+        return state;
+      }
+    }
+    // Preserve unpaired UTF-16 units and the exact syntax error category.
     let start = 0, end = input.length;
     while (start < end && whitespace(input[start])) start++;
     let position = find(input, '/', start, end);

@@ -38,6 +38,48 @@ console.log('MIME_COMPLETE',cursor.next().done);
 }
 
 #[test]
+fn large_header_uses_metered_native_records_without_public_hook_dispatch() {
+    let lines = run(r#"
+function __franken_mime_parse(){throw Error('guest parse');}
+function __franken_mime_parameter_error(){throw Error('guest validation');}
+function __franken_mime_parameters_string(){throw Error('guest format');}
+const {MIMEType,MIMEParams}=require('node:util');
+const value='x'.repeat(8192)+'; beta';
+const mime=new MIMEType('Text/Plain; q="'+value+'";Q=ignored;n=next');
+const p=mime.params;
+const keys=p.keys();
+console.log(p instanceof MIMEParams,keys.next().value,p.get('q')===value);
+p.delete('n');
+p.set('z','a"b\\c');
+console.log(keys.next().value,keys.next().done);
+const text=String(mime);
+console.log(text==='text/plain;q="'+value+'";z="a\\"b\\\\c"');
+console.log(new MIMEType(text).params.get('z')==='a"b\\c');
+"#);
+    assert_eq!(lines, ["true q true", "z true", "true", "true"]);
+}
+
+#[test]
+fn exact_code_unit_recovery_preserves_parameters_after_invalid_text() {
+    let lines = run(r#"
+const {MIMEType}=require('util');
+const m=new MIMEType('text/plain;bad="\ud800";good=café');
+const p=m.params;
+try { p.set('good','\udfff'); } catch(e) { console.log(e.code); }
+console.log(String(m));
+console.log(String(new MIMEType('x/y;one="v"😀lost=bad;two=ok')));
+"#);
+    assert_eq!(
+        lines,
+        [
+            "ERR_INVALID_MIME_SYNTAX",
+            "text/plain;good=\"café\"",
+            "x/y;one=v;two=ok",
+        ]
+    );
+}
+
+#[test]
 fn invalid_parameter_mutations_do_not_publish_header_injection_or_replace_state() {
     let lines = run(r#"
 const {MIMEType}=require('util');const mime=new MIMEType('text/plain;charset=utf-8');

@@ -8876,6 +8876,9 @@ impl InterpreterCore {
                 }
                 Ok(Value::Bool(self.stream_plain_text_slice()))
             }
+            "builtin:NodeMimeParse" => self.node_mime_parse(args),
+            "builtin:NodeMimeParameterError" => self.node_mime_parameter_error(args),
+            "builtin:NodeMimeParametersString" => self.node_mime_parameters_string(args),
             "builtin:NodeBuiltinMajor" => {
                 if args.count != 0 {
                     return Err(InterpreterError::TypeError {

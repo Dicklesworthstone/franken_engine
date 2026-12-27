@@ -12150,6 +12150,11 @@ pub(super) fn hostcall_exception_is_operand_derived(
         // Private zero-argument queries of the recorded execution target.
         // They return primitives and cannot read guest or ambient host state.
         "builtin:StreamPreserveChunks" | "builtin:StreamDeferIdleEof" | "builtin:NodeBuiltinMajor" => inputs.is_empty(),
+        // The private MIME operations inspect only primitive strings or
+        // branded Map storage. They never dispatch guest conversion hooks.
+        // Map reads also join the mutation label in the interpreter.
+        "builtin:NodeMimeParse" | "builtin:NodeMimeParametersString" => inputs.len() == 1,
+        "builtin:NodeMimeParameterError" => inputs.len() == 2,
         // Private abort registration checks native slots and callable identity,
         // then allocates a listener record. It never invokes the listener or
         // guest getters/coercions; argument labels still join the result and
@@ -12440,6 +12445,9 @@ fn hostcall_mutation_kind(capability: &str) -> HostcallMutationKind {
                 | "builtin:StreamPreserveChunks"
                 | "builtin:StreamDeferIdleEof"
                 | "builtin:NodeBuiltinMajor"
+                | "builtin:NodeMimeParse"
+                | "builtin:NodeMimeParametersString"
+                | "builtin:NodeMimeParameterError"
                 | "builtin:BufferIsBuffer"
                 | "builtin:ArrayIsArrayFunction"
                 | "builtin:BufferObjectToString"
@@ -15018,6 +15026,8 @@ fn simulate_ir2_flow_labels_inner<O: FlowOp>(
                             | "builtin:StreamPreserveChunks"
                             | "builtin:StreamDeferIdleEof"
                             | "builtin:NodeBuiltinMajor"
+                            | "builtin:NodeMimeParametersString"
+                            | "builtin:NodeMimeParameterError"
                     )
                 {
                     result_shape = FlowValueShape::Primitive;

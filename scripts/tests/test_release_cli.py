@@ -161,6 +161,22 @@ console.log(headers.length,headers[0],headers[31]);
         last = r'application/problem+json;charset=UTF-8;profile="urn:api;v=31";title="item \"31\""'
         self.check_default_budget_replay(source, f"32 {first} {last}")
 
+    def test_mime_large_parameter_at_default_budget_and_replay(self):
+        source = r"""const {MIMEType}=require('node:util');
+const value='x'.repeat(8192)+'; beta';
+const m=new MIMEType('text/plain;description="'+value+'";charset=UTF-8');
+const params=m.params;
+const cursor=params.entries();
+const first=cursor.next().value;
+params.set('title','a"b\\c');
+params.delete('charset');
+const text=String(m);
+const expected='text/plain;description="'+value+'";title="a\\"b\\\\c"';
+console.log(first[0],first[1]===value,cursor.next().value[0],cursor.next().done,
+  text===expected,new MIMEType(text).params.get('title')==='a"b\\c');
+"""
+        self.check_default_budget_replay(source, "description true title true true true")
+
     def test_mime_recovery_and_live_keys_by_target(self):
         source = r"""const {MIMEType}=require('node:util');
 const mime=new MIMEType('X/Y;A="one" junk=old;z="a;b";a=ignored');

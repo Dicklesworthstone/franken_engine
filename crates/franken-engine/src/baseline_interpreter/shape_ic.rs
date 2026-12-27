@@ -158,6 +158,19 @@ pub(super) fn fold_own_string_property_found_mode(
     }
 }
 
+/// The event of a named read that no object on the chain answered, after
+/// `depth` of them.
+pub(super) fn fold_string_property_absent_mode(
+    mode: WitnessMode,
+    witness: &mut DeterministicEventWitness,
+    key: &str,
+    receiver: ObjectId,
+    depth: u32,
+) {
+    PropertyWitnessWords::for_absent_string_mode(mode, key, receiver, depth)
+        .fold_into_mode(mode, witness);
+}
+
 /// Zero-allocation `DeterministicEventWitness::fast_key_word` for the decimal
 /// ASCII representation of a canonical `u32` array index.
 #[inline]
@@ -504,6 +517,38 @@ impl PropertyWitnessWords {
             WitnessMode::ComposableV1 => {
                 Self::for_string_at_depth(key, object_id, depth).into_composable()
             }
+        }
+    }
+
+    /// Only the compact tuple names the receiver.
+    pub(super) fn for_absent_string_mode(
+        mode: WitnessMode,
+        key: &str,
+        receiver: ObjectId,
+        depth: u32,
+    ) -> Self {
+        let full = || {
+            let key = RuntimePropertyKey::String(JsString::from(key));
+            Self::from_payload_bytes(
+                format!(
+                    "property_not_found:key={},final_depth={depth}",
+                    key.diagnostic()
+                )
+                .as_bytes(),
+            )
+        };
+        match mode {
+            WitnessMode::BoundaryOnly => Self::CompactTuple(0, 0),
+            WitnessMode::CompactDiagnosticTuple => Self::CompactTuple(
+                DeterministicEventWitness::compact_tuple_header(
+                    COMPACT_TAG_NOT_FOUND,
+                    receiver.0,
+                    depth.min(u16::MAX as u32) as u16,
+                ),
+                DeterministicEventWitness::fast_key_word(key.as_bytes()),
+            ),
+            WitnessMode::CanonicalPropertyResolution => full(),
+            WitnessMode::ComposableV1 => full().into_composable(),
         }
     }
 
@@ -1683,6 +1728,53 @@ pub(super) struct ProtoMethodIc {
     pub(super) witness: Option<PropertyWitnessWords>,
 }
 
+/// One object of a prototype chain, as a named read found it. Its shape says
+/// what it stores, not which prototype it has.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct ChainLink {
+    pub(super) id: ObjectId,
+    pub(super) shape_id: u32,
+    pub(super) prototype: Option<ObjectId>,
+    pub(super) is_null_prototype: bool,
+}
+
+/// %Array.prototype% and %Object.prototype%: the links of objects that do not
+/// store one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct ImplicitPrototypes {
+    pub(super) array: Option<ObjectId>,
+    pub(super) object: Option<ObjectId>,
+}
+
+/// What ended a named read.
+#[derive(Debug, Clone)]
+pub(super) enum ChainAnswer {
+    /// The last object has the value in this slot.
+    Stored(usize),
+    /// The last object has this member without storing it.
+    Virtual(Value),
+    /// No object has it. Objects of some kinds have methods behind the whole
+    /// chain, so the receiver's kind counts here.
+    Absent { brand: Option<Box<str>> },
+}
+
+/// A named read that went on behind the receiver, or that found nothing.
+#[derive(Debug, Clone)]
+pub(super) struct ChainRead {
+    pub(super) key: JsString,
+    /// Any object like this one.
+    pub(super) receiver: ChainLink,
+    /// But only this one: built-in prototypes have members of their own that
+    /// no shape shows.
+    pub(super) only_receiver: bool,
+    /// The objects behind it, up to the last one.
+    pub(super) links: Box<[ChainLink]>,
+    pub(super) implicit: ImplicitPrototypes,
+    pub(super) answer: ChainAnswer,
+    /// The event, unless it names the receiver.
+    pub(super) witness: PropertyWitnessWords,
+}
+
 /// Out-of-line payload for [`IpIcSlot::StringProtoMethod`].
 #[derive(Debug, Clone)]
 pub(super) struct StringProtoMethodIc {
@@ -1751,6 +1843,8 @@ pub(super) enum IpIcSlot {
     /// objects/arrays/RegExps. Boxed so hot `GlobalName`/`PropRead`/`IndexRead`
     /// slots stay compact in L1 cache.
     ProtoMethod(Box<ProtoMethodIc>),
+    /// Named reads of up to four kinds of receivers, wherever each one ends.
+    ChainReads(Vec<ChainRead>),
     /// Resolution of the intrinsic Map/Set size getter. The backing store
     /// can change without a shape transition, so never cache its length.
     CollectionSize {
@@ -2711,6 +2805,48 @@ mod tests {
                         .fold_into_mode(mode, &mut cached);
                     assert_eq!(direct, reference.deterministic_witness, "{mode:?} {name}");
                     assert_eq!(cached, direct, "{mode:?} {name}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn an_absent_property_has_one_witness_however_it_was_read() {
+        for mode in [
+            WitnessMode::BoundaryOnly,
+            WitnessMode::CompactDiagnosticTuple,
+            WitnessMode::CanonicalPropertyResolution,
+            WitnessMode::ComposableV1,
+        ] {
+            let mut reference = crate::deterministic_replay::NondeterminismTrace::new("reference");
+            let mut direct = DeterministicEventWitness::default();
+            for name in ["", "x", "options", "~pk~x:D800", &"long".repeat(60)] {
+                let key = RuntimePropertyKey::String(JsString::from(name));
+                for depth in [1, 3, 1024] {
+                    match mode {
+                        WitnessMode::BoundaryOnly => {}
+                        WitnessMode::CompactDiagnosticTuple => {
+                            reference.deterministic_witness.fold_compact_tuple(
+                                COMPACT_TAG_NOT_FOUND,
+                                7,
+                                compact_runtime_property_key_word(&key),
+                                depth as u16,
+                            );
+                        }
+                        WitnessMode::CanonicalPropertyResolution | WitnessMode::ComposableV1 => {
+                            reference.witness_full_payload(
+                                mode,
+                                NondeterminismSource::PropertyResolution,
+                                format!(
+                                    "property_not_found:key={},final_depth={depth}",
+                                    key.diagnostic()
+                                )
+                                .as_bytes(),
+                            );
+                        }
+                    }
+                    fold_string_property_absent_mode(mode, &mut direct, name, ObjectId(7), depth);
+                    assert_eq!(direct, reference.deterministic_witness, "{mode:?} {name}");
                 }
             }
         }

@@ -37,9 +37,10 @@ use crate::ir_contract::Ir3Instruction;
 use crate::js_string::JsString;
 
 use super::shape_ic::{
-    ConstructSiteIc, IpIcSlot, ModuleIcKey, PolyPropEntry, PropertyWitnessWords, ProtoMethodIc,
-    SHAPE_ID_UNVERIFIED, StringProtoMethodIc, fold_own_index_property_found_mode,
-    fold_own_string_property_found_mode, fold_string_property_found_at_depth_mode,
+    ChainAnswer, ChainLink, ChainRead, ConstructSiteIc, ImplicitPrototypes, IpIcSlot, ModuleIcKey,
+    PolyPropEntry, PropertyWitnessWords, ProtoMethodIc, SHAPE_ID_UNVERIFIED, StringProtoMethodIc,
+    fold_own_index_property_found_mode, fold_own_string_property_found_mode,
+    fold_string_property_absent_mode, fold_string_property_found_at_depth_mode,
 };
 use super::{
     BuiltinFunctionKind, CallFrame, CatchFrame, ClosureMethodMetadata, ClosureSideTable,
@@ -2924,7 +2925,8 @@ impl InterpreterCore {
             return None;
         }
         let receiver_meta = self.shape_table.meta(receiver_shape_id)?;
-        if receiver_meta.contains_own_key(key_str) {
+        // A built-in prototype has members that it does not store.
+        if receiver_meta.contains_own_key(key_str) || receiver_meta.is_builtin_prototype {
             return None;
         }
         let (is_array, receiver_proto, is_null_proto, has_brand, has_own) = {
@@ -3070,6 +3072,248 @@ impl InterpreterCore {
             return Some(val);
         }
         None
+    }
+
+    /// Walks the chain of a named read as the ordinary [[Get]] does and keeps
+    /// the way, if every object on it is a plain one. What has an accessor, a
+    /// label or a member behind the chain stays with ordinary dispatch.
+    #[cold]
+    #[inline(never)]
+    fn populate_chain_ic(
+        &mut self,
+        current_slot: &mut IpIcSlot,
+        receiver: ObjectId,
+        key: &JsString,
+        read_witness: &mut DeterministicEventWitness,
+    ) -> Option<Value> {
+        const MOST_OBJECTS: usize = 9;
+        const MOST_READS: usize = 4;
+        let name = key.as_str()?;
+        // The elements of an array are no part of its shape.
+        if name == "__proto__"
+            || name.as_bytes().first().is_some_and(u8::is_ascii_digit)
+            || super::legacy_regexp::is_legacy_regexp_static(name)
+            || !self.object_mutation_labels.is_empty()
+        {
+            return None;
+        }
+        let implicit = ImplicitPrototypes {
+            array: self.builtin_prototypes.get("Array").copied(),
+            object: self.builtin_prototypes.get("Object").copied(),
+        };
+        let prop_key = RuntimePropertyKey::String(key.clone());
+        let mut objects = Vec::new();
+        let mut only_receiver = false;
+        let mut id = receiver;
+        let answer = loop {
+            let shape_id = self.ensure_plain_object_shape_id(id);
+            if shape_id == SHAPE_ID_UNVERIFIED || objects.len() == MOST_OBJECTS {
+                return None;
+            }
+            let object = self.heap.get(id.0 as usize)?;
+            objects.push(ChainLink {
+                id,
+                shape_id,
+                prototype: object.prototype,
+                is_null_prototype: object.is_null_prototype,
+            });
+            if object.contains_own_runtime_property(&prop_key) {
+                let (slot, _) = self.shape_table.meta(shape_id)?.data_slot(name)?;
+                break ChainAnswer::Stored(slot);
+            }
+            if self.builtin_prototype_name(id).is_some() {
+                // Some constructors are made at their first use.
+                if name == "constructor"
+                    || self.builtin_prototypes.get("Buffer") == Some(&id)
+                    || self.prototype_getter_at(id, &prop_key).is_some()
+                {
+                    return None;
+                }
+                only_receiver |= id == receiver;
+                if let Some(value) = self.canonical_prototype_virtual_property(id, &prop_key) {
+                    break ChainAnswer::Virtual(value);
+                }
+            }
+            // Without %Array.prototype% in the heap its members are found at the
+            // array, and what it does not have at the next object.
+            if object.is_array
+                && implicit.array.is_none()
+                && (name == "constructor" || Self::array_prototype_method(name).is_some())
+            {
+                return None;
+            }
+            let Some(next) = self.observable_prototype_link(object, id) else {
+                let brand = self.heap.get(receiver.0 as usize)?.brand();
+                // %Object.prototype%'s members can be there without the object,
+                // but not behind a chain that was cut off. Errors keep their
+                // `toString` even then.
+                let hidden = if object.is_null_prototype {
+                    name == "toString" && self.chain_has_error_prototype(receiver)
+                } else {
+                    name == "constructor" || Self::object_prototype_method(name).is_some()
+                };
+                if hidden
+                    || name == "size"
+                    || brand.is_some_and(|brand| {
+                        Self::collection_prototype_method(brand, name).is_some()
+                    })
+                {
+                    return None;
+                }
+                break ChainAnswer::Absent {
+                    brand: brand.map(Box::from),
+                };
+            };
+            id = next;
+        };
+        let depth = objects.len() as u32 - 1;
+        let mode = self.config.witness_mode;
+        let read = ChainRead {
+            key: key.clone(),
+            receiver: *objects.first()?,
+            only_receiver,
+            links: objects[1..].into(),
+            implicit,
+            witness: match &answer {
+                ChainAnswer::Absent { .. } => {
+                    PropertyWitnessWords::for_absent_string_mode(mode, name, receiver, depth + 1)
+                }
+                _ => PropertyWitnessWords::for_string_at_depth_mode(mode, name, id, depth),
+            },
+            answer,
+        };
+        let value = self.read_through_chain(
+            std::slice::from_ref(&read),
+            receiver,
+            key,
+            implicit,
+            read_witness,
+        )?;
+        if let IpIcSlot::ChainReads(reads) = current_slot {
+            // An entry whose way has changed gives its place to the new one.
+            let changed = reads.iter().position(|old| {
+                old.key == read.key
+                    && (!old.only_receiver || old.receiver.id == receiver)
+                    && ChainLink {
+                        id: receiver,
+                        ..old.receiver
+                    } == read.receiver
+            });
+            let full = reads.len() >= MOST_READS;
+            match changed.or(full.then_some(receiver.0 as usize % MOST_READS)) {
+                Some(place) => reads[place] = read,
+                None => reads.push(read),
+            }
+        } else {
+            *current_slot = IpIcSlot::ChainReads(vec![read]);
+        }
+        Some(value)
+    }
+
+    /// The answer of an entry whose objects are all as they were, and its
+    /// event.
+    #[inline(never)]
+    fn read_through_chain(
+        &self,
+        reads: &[ChainRead],
+        receiver: ObjectId,
+        key: &JsString,
+        implicit: ImplicitPrototypes,
+        witness: &mut DeterministicEventWitness,
+    ) -> Option<Value> {
+        let current = |link: &ChainLink, id: ObjectId| {
+            let (shape_id, object) = self.heap.value.get_with_shape(id.0 as usize)?;
+            (shape_id == link.shape_id
+                && object.prototype == link.prototype
+                && object.is_null_prototype == link.is_null_prototype)
+                .then_some(object)
+        };
+        let (read, object) = reads.iter().find_map(|read| {
+            if read.key != *key || (read.only_receiver && read.receiver.id != receiver) {
+                return None;
+            }
+            Some((read, current(&read.receiver, receiver)?))
+        })?;
+        if read.implicit != implicit || !self.object_mutation_labels.is_empty() {
+            return None;
+        }
+        let mut last = object;
+        for link in &read.links {
+            last = current(link, link.id)?;
+        }
+        let stored;
+        let value = match &read.answer {
+            ChainAnswer::Stored(slot) => {
+                stored = last.properties.get_ordinary_slot_value(*slot)?;
+                &stored
+            }
+            ChainAnswer::Virtual(value) => value,
+            ChainAnswer::Absent { brand } => {
+                if object.brand() != brand.as_deref() {
+                    return None;
+                }
+                &Value::Undefined
+            }
+        };
+        let value = match value {
+            Value::BuiltinFunction(builtin) => {
+                builtin.bound_object.is_none().then(|| value.clone())?
+            }
+            _ => copy_public_prop_value(value, &self.closure_method_metadata)?,
+        };
+        let mode = self.config.witness_mode;
+        match &read.answer {
+            ChainAnswer::Absent { .. } if mode == WitnessMode::CompactDiagnosticTuple => {
+                let depth = read.links.len() as u32 + 1;
+                fold_string_property_absent_mode(mode, witness, key.as_str()?, receiver, depth);
+            }
+            ChainAnswer::Stored(_) if read.links.is_empty() => {
+                fold_own_string_property_found_mode(mode, witness, key.as_str()?, receiver);
+            }
+            _ => read.witness.fold_into_mode(mode, witness),
+        }
+        Some(value)
+    }
+
+    /// Whether no object on the chain has this element. All of them have to be
+    /// plain, like the ones of a cached read.
+    #[inline(never)]
+    fn index_is_absent(
+        &mut self,
+        receiver: ObjectId,
+        index: u32,
+        witness: &mut DeterministicEventWitness,
+    ) -> bool {
+        const MOST_OBJECTS: u32 = 9;
+        if !self.object_mutation_labels.is_empty() {
+            return false;
+        }
+        let name = index.to_string();
+        let key = RuntimePropertyKey::String(JsString::from(name.as_str()));
+        let mut id = receiver;
+        for depth in 1..=MOST_OBJECTS {
+            if self.ensure_plain_object_shape_id(id) == SHAPE_ID_UNVERIFIED {
+                return false;
+            }
+            let Some(object) = self.heap.get(id.0 as usize) else {
+                return false;
+            };
+            if object.contains_own_runtime_property(&key) {
+                return false;
+            }
+            let Some(next) = self.observable_prototype_link(object, id) else {
+                fold_string_property_absent_mode(
+                    self.config.witness_mode,
+                    witness,
+                    &name,
+                    receiver,
+                    depth,
+                );
+                return true;
+            };
+            id = next;
+        }
+        false
     }
 
     // The intrinsic String.prototype wraps "". It cannot use the plain
@@ -4329,8 +4573,21 @@ impl InterpreterCore {
         ic_slot: &mut IpIcSlot,
         oid: ObjectId,
         key_owned: JsString,
+        is_object: bool,
         read_witness: &mut DeterministicEventWitness,
     ) -> Option<Value> {
+        // One place that reads from several kinds of objects keeps them all.
+        let keeps_several = match &*ic_slot {
+            IpIcSlot::ChainReads(_) => true,
+            IpIcSlot::ProtoMethod(method) => method.key == key_owned,
+            _ => false,
+        };
+        if is_object
+            && keeps_several
+            && let Some(value) = self.populate_chain_ic(ic_slot, oid, &key_owned, read_witness)
+        {
+            return Some(value);
+        }
         if let Some(prop_slot) = self.populate_prop_read_ic(ic_slot, oid, &key_owned) {
             let val = self
                 .heap
@@ -4360,6 +4617,8 @@ impl InterpreterCore {
                 );
             }
             Some(val)
+        } else if is_object && !keeps_several {
+            self.populate_chain_ic(ic_slot, oid, &key_owned, read_witness)
         } else {
             None
         }
@@ -6670,6 +6929,7 @@ impl InterpreterCore {
                     let mut read_witness = det_witness;
                     let receiver = &self.registers.value[base + obj_reg];
                     if !matches!(receiver, Value::Str(_)) {
+                        let is_object = matches!(receiver, Value::Object(_));
                         let static_key = if is_static {
                             let Some(s) = module.constant_pool.get(op.payload as usize) else {
                                 break;
@@ -6889,6 +7149,17 @@ impl InterpreterCore {
                                         None
                                     }
                                 }
+                                IpIcSlot::ChainReads(reads) if is_object => self
+                                    .read_through_chain(
+                                        reads,
+                                        oid,
+                                        key_str,
+                                        ImplicitPrototypes {
+                                            array: array_proto_id,
+                                            object: object_proto_id,
+                                        },
+                                        &mut read_witness,
+                                    ),
                                 IpIcSlot::ProtoMethod(pm) if pm.key == *key_str => {
                                     let ProtoMethodIc {
                                         receiver_shape_id,
@@ -7097,6 +7368,7 @@ impl InterpreterCore {
                                     ic_slot,
                                     oid,
                                     key_owned,
+                                    is_object,
                                     &mut read_witness,
                                 ) else {
                                     break;
@@ -7198,7 +7470,15 @@ impl InterpreterCore {
                                 continue;
                             }
                             let Some(val) = self.fast_get_index_value_cold(oid, idx) else {
-                                break;
+                                if !is_object || !self.index_is_absent(oid, idx, &mut read_witness)
+                                {
+                                    break;
+                                }
+                                write_static_variant!(dst, Value::Undefined, FastScalar::Undefined);
+                                det_witness = read_witness;
+                                exec_ticks += 1;
+                                ip += 1;
+                                continue;
                             };
                             if !write_any_reg!(dst, val) {
                                 break;
@@ -8941,6 +9221,11 @@ impl InterpreterCore {
                         (Value::Object(a), Value::Object(b)) => a == b,
                         (Value::BuiltinFunction(a), Value::BuiltinFunction(b)) => a == b,
                         (Value::Str(a), Value::Str(b)) => a == b,
+                        // `===` converts nothing, and `==` has nothing to
+                        // convert next to null or undefined.
+                        _ if strict => Self::strict_eq_values(lval, rval),
+                        (Value::Null | Value::Undefined, _)
+                        | (_, Value::Null | Value::Undefined) => false,
                         _ => break,
                     };
                     write_bool_reg!(dst, if negate { !matches_eq } else { matches_eq });
@@ -12756,6 +13041,156 @@ mod tests {
             core_i.tier_i_specialized_instructions_executed > 0,
             "expected specialized Tier-I execution for:\n{source}"
         );
+    }
+
+    /// Named reads that go on behind the receiver, or that find nothing. The
+    /// answers are Node 26's.
+    #[test]
+    fn named_reads_stay_on_the_fast_path_wherever_they_end() {
+        for (source, expected, stays) in [
+            (
+                r#"class A { m() { return 1; } }
+        class B extends A { k() { return 3; } }
+        class D extends B { constructor() { super(); this.own = 4; } }
+        const d = new D(), b = new B(), plain = { own: 5 }, bare = Object.create(null), list = [1, 2, 3], error = new Error("e");
+        bare.own = 6;
+        const all = [d, b, plain, list];
+        const m = A.prototype.m, k = B.prototype.k, has = Object.prototype.hasOwnProperty, text = Object.prototype.toString;
+        let n = 0;
+        for (let i = 0; i < 1200; i++) {
+          const at = all[i % 4];
+          if (d.m === m) n += 1;
+          if (d.k === k) n += 2;
+          if (d.missing === undefined) n += 3;
+          if (at.own === undefined) n += 4; else n += at.own * 10;
+          if (at.hasOwnProperty === has) n += 5;
+          if (at.toString === text) n += 7;
+          if (list[i % 5] === undefined) n += 11;
+          if (plain[i % 2 ? "own" : "none"] === undefined) n += 13;
+          if (error.code === undefined) n += 17;
+        }
+        n;"#,
+                82380,
+                true,
+            ),
+            // Its places with `at` see six kinds of objects, more than they keep.
+            (
+                r#"class A { m() { return 1; } }
+        class B extends A { k() { return 3; } }
+        class D extends B { constructor() { super(); this.own = 4; } }
+        const d = new D(), b = new B(), plain = { own: 5 }, bare = Object.create(null), list = [1, 2, 3], error = new Error("e");
+        bare.own = 6;
+        const all = [d, b, plain, bare, list, error];
+        const m = A.prototype.m, k = B.prototype.k, has = Object.prototype.hasOwnProperty, text = Object.prototype.toString;
+        let n = 0;
+        for (let i = 0; i < 1200; i++) {
+          const at = all[i % 6];
+          if (d.m === m) n += 1;
+          if (d.k === k) n += 2;
+          if (d.missing === undefined) n += 3;
+          if (at.own === undefined) n += 4; else n += at.own * 10;
+          if (at.hasOwnProperty === has) n += 5;
+          if (at.toString === text) n += 7;
+          if (list[i % 5] === undefined) n += 11;
+          if (plain[i % 2 ? "own" : "none"] === undefined) n += 13;
+          if (error.code === undefined) n += 17;
+        }
+        n;"#,
+                82280,
+                false,
+            ),
+            (
+                r#"const far = { deep: 1 }, near = Object.create(far), object = Object.create(near), list = [1];
+        const change = (i) => {
+          if (i === 100) near.later = 10;
+          if (i === 200) far.deep = 2;
+          if (i === 250) near.deep = 3;
+          if (i === 300) delete near.deep;
+          if (i === 350) Object.prototype.anywhere = 20;
+          if (i === 400) Array.prototype[3] = 30;
+          if (i === 450) Object.defineProperty(far, "getter", { get() { return 40 + this.deep; }, configurable: true });
+          if (i === 500) Object.setPrototypeOf(object, far);
+          if (i === 550) delete Object.prototype.anywhere;
+          if (i === 600) delete Array.prototype[3];
+          if (i === 650) object.deep = 50;
+        };
+        let n = 0;
+        for (let i = 0; i < 700; i++) {
+          if (i % 50 === 0) change(i);
+          n += object.deep + (object.later || 0) + (object.anywhere || 0) + (list[3] || 0);
+          n += (object.getter || 0) + (list.anywhere || 0);
+        }
+        n;"#,
+                34550,
+                false,
+            ),
+            (
+                r#"const owners = [Map.prototype, Set.prototype, RegExp.prototype, Object.prototype, Array.prototype, Symbol.prototype, Date.prototype];
+        const value = Object.prototype.valueOf, text = Object.prototype.toString;
+        let n = 0;
+        for (let i = 0; i < 700; i++) {
+          const owner = owners[i % 7];
+          if (owner.valueOf === value) n += 1;
+          if (owner.toString === text) n += 3;
+          if (owner.slice !== undefined) n += 10;
+          if (owner.get !== undefined) n += 100;
+          if (owner.constructor === Object) n += 1000;
+          if (owner.nothing === undefined) n += 5;
+        }
+        n;"#,
+                115900,
+                false,
+            ),
+        ] {
+            assert_fast_matches_tier_r(source, Value::Int(expected), 1_000_000);
+            if stays {
+                assert_stays_on_the_fast_path(source);
+            }
+        }
+    }
+
+    /// Nine of ten instructions of the program run in the executor.
+    fn assert_stays_on_the_fast_path(source: &str) {
+        let module = lower_script(source);
+        let program = CompactTier1Program::compile(&module).unwrap();
+        let mut config = InterpreterConfig::quickjs_defaults();
+        config.granted_capabilities = test_capabilities();
+        config.instruction_budget = 1_000_000;
+        let mut core = InterpreterCore::new(config, "stays");
+        core.execute_with_trace_handoff(&module, Some(&program), TraceHandoff::RetainInCore)
+            .unwrap();
+        assert!(
+            core.tier_i_specialized_instructions_executed * 10 > core.instructions_executed * 9,
+            "{} of {} on the fast path of\n{source}",
+            core.tier_i_specialized_instructions_executed,
+            core.instructions_executed
+        );
+    }
+
+    /// Values of all kinds next to each other. The answer is Node 26's.
+    #[test]
+    fn comparisons_of_different_kinds_stay_on_the_fast_path() {
+        let source = r#"const f = () => 1, g = () => 2, o = { x: 1 }, big = 5n, sign = Symbol("s"), nan = 0 / 0, max = Math.max;
+        const all = [f, g, o, 1, "1", null, undefined, true, 1.5, nan];
+        let n = 0;
+        for (let i = 0; i < 1200; i++) {
+          const at = all[i % 10], next = all[(i * 7 + 3) % 10];
+          if (at === f) n += 1;
+          if (at !== o) n += 2;
+          if (at === undefined) n += 3;
+          if (at == null) n += 5;
+          if (undefined != at) n += 7;
+          if (at === big) n += 11;
+          if (big !== sign) n += 13;
+          if (sign === sign) n += 17;
+          if (null == big) n += 19;
+          if (at === next) n += 23;
+          if (at !== at) n += 29;
+          if (max === at || max !== max) n += 31;
+        }
+        n;"#;
+        assert_fast_matches_tier_r(source, Value::Int(50_040), 1_000_000);
+        assert_stays_on_the_fast_path(source);
     }
 
     const GLOBAL_RUN: &str = r#"

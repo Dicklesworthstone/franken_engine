@@ -236,7 +236,8 @@ fn weakmap_prototype_methods_reject_non_weakmap_receivers() {
     assert!(matches!(
         err,
         InterpreterError::TypeError { expected, got }
-            if expected == "WeakMap" && got == "object"
+            if expected == "WeakMap"
+                && got == "object without matching weak collection storage"
     ));
 }
 

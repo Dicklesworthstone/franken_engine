@@ -1464,10 +1464,17 @@ fn prepare_source_entry_js_runtime_default_import_named_type_with_named_clause_s
 }
 
 #[test]
-fn prepare_source_entry_empty_ts_source_fails() {
-    let err = prepare_source_entry_for_public_entrypoints("   ", "empty.ts", "t-4", "d-4", "p-4")
-        .unwrap_err();
-    assert!(matches!(err, TsNormalizationError::EmptySource));
+fn prepare_source_entry_accepts_a_blank_ts_file_but_no_blank_declaration_file() {
+    let prepared =
+        prepare_source_entry_for_public_entrypoints("   ", "empty.ts", "t-4", "d-4", "p-4")
+            .unwrap();
+    assert_eq!(prepared.prepared_source, "   ");
+    // JavaScript has no such white space, so this is not a blank file.
+    for (source, file) in [("\u{85}", "empty.ts"), ("   ", "empty.d.ts")] {
+        let err = prepare_source_entry_for_public_entrypoints(source, file, "t-4", "d-4", "p-4")
+            .unwrap_err();
+        assert!(matches!(err, TsNormalizationError::EmptySource), "{file}");
+    }
 }
 
 // ===========================================================================

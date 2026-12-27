@@ -83,7 +83,15 @@ class ReleaseCLI(unittest.TestCase):
         self.write("unfinished.js", SETTLEMENT + "const returns = [;")
         self.invoke("run", "--input", "unfinished.js", "--out", "invalid.json",
                     "--extension-id", "warehouse-closing", status=2, error="parse:")
-        self.assertFalse((self.cwd / "invalid.json").exists())
+        # The report of a program that never ran is its signed refusal.
+        refusal = self.read("invalid.json")
+        self.assertEqual(refusal["outcome"], "rejected_before_run")
+        self.assertEqual(refusal["exit_code"], 2)
+        self.assertIn("parse:", refusal["error"])
+        self.assertEqual(len(refusal["committed_evidence_chain"]["entries"]), 1)
+        self.assertNotIn("replay_input", refusal)
+        self.invoke("replay", "run", "--trace", "invalid.json", status=2,
+                    error="refused before it ran")
 
     def test_compile_binding(self):
         self.write("settlement.js", SETTLEMENT)

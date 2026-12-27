@@ -33,7 +33,7 @@ use crate::baseline_interpreter::{
     CompactTier1Program, ConsoleEntry, ExecutionResult, FailedConsoleSink, GuestExceptionClass,
     HookAction, IfcRuntimeFlowAudit, InterpreterConfig, InterpreterError, InterpreterHook,
     LaneChoice, LaneExecutionCapture, LaneReason, LaneRouter, ModuleSourceIntegrity, RoutedResult,
-    generated_code_fault_code,
+    Value, generated_code_fault_code,
 };
 use crate::bayesian_posterior::{
     Evidence, LikelihoodModel, Posterior, RiskState, UpdateResult, UpdaterStore,
@@ -2354,6 +2354,42 @@ impl RunEnding {
             outcome,
             rationale,
             metadata,
+        }
+    }
+}
+
+/// The text a report shows for a program's completion value. An object, a
+/// function or a symbol is shown by its kind alone: its number counts what the
+/// run made before it, which protected data can decide while the reference
+/// itself stays public.
+fn reported_value(value: &Value) -> String {
+    match value {
+        Value::Symbol(_) => "Symbol()".to_string(),
+        Value::Undefined
+        | Value::Null
+        | Value::Bool(_)
+        | Value::Int(_)
+        | Value::BigInt(_)
+        | Value::Float(_)
+        | Value::Str(_)
+        | Value::BuiltinFunction(_)
+        | Value::Accessor { .. } => value.to_string(),
+        Value::Object(_)
+        | Value::Function(_)
+        | Value::Closure(_)
+        | Value::Iterator(_)
+        | Value::GeneratorFunction(_)
+        | Value::Generator(_)
+        | Value::AsyncFunction(_)
+        | Value::AsyncFunctionObject(_)
+        | Value::AsyncGeneratorFunction(_)
+        | Value::AsyncGeneratorObject(_)
+        | Value::Promise(_) => {
+            let shown = value.to_string();
+            match shown.split_once('#') {
+                Some((kind, _)) => format!("{kind}]"),
+                None => shown,
+            }
         }
     }
 }
@@ -6299,7 +6335,7 @@ impl ExecutionOrchestrator {
                 .into());
             }
             let mut exec_result = routed.result;
-            let execution_value = format!("{}", exec_result.value);
+            let execution_value = reported_value(&exec_result.value);
             let dropped_console_entries = exec_result.dropped_console_entries;
             let exit_code = exec_result.exit_code;
             let instructions_executed = exec_result.instructions_executed;
@@ -8459,7 +8495,7 @@ impl ExecutionOrchestrator {
                 exec.instructions_executed,
                 exec.hostcall_decision_count(),
                 if exec.completion_label.can_flow_to(&Label::Internal) {
-                    exec.value.to_string()
+                    reported_value(&exec.value)
                 } else {
                     format!("[withheld: labeled {}]", exec.completion_label)
                 }
@@ -10375,6 +10411,40 @@ mod tests {
                 ("capability_witness.denied_capabilities", "object.property"),
             ],
         )
+    }
+
+    /// How many objects a run made before its last value says nothing in the
+    /// report, neither as the value nor in the evidence.
+    #[test]
+    fn a_reported_reference_does_not_count_what_was_made_before_it() {
+        for (last, shown) in [
+            ("({});", "[object]"),
+            ("[1, 2];", "[object]"),
+            ("Promise.resolve(1);", "[promise]"),
+            ("Symbol('a');", "Symbol()"),
+            ("'[object#3]';", "[object#3]"),
+        ] {
+            for before in [
+                "",
+                "JSON.parse('[{},{},{}]'); Promise.resolve(2); Symbol('b');",
+            ] {
+                let mut package = package_with_source(&format!("{before}{last}"));
+                package.capabilities.push("builtin".to_string());
+                let result = ExecutionOrchestrator::new_lab(OrchestratorConfig::default())
+                    .execute(&package)
+                    .expect("the program completes");
+                assert_eq!(result.execution_value, shown, "{before}{last}");
+                assert!(
+                    result.evidence_entries.iter().any(|entry| {
+                        entry
+                            .witnesses
+                            .iter()
+                            .any(|witness| witness.value.ends_with(&format!(" value={shown}")))
+                    }),
+                    "{before}{last}"
+                );
+            }
+        }
     }
 
     #[test]

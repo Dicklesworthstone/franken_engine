@@ -223,7 +223,7 @@ fn run_with(
     let (http, emit) = match sink {
         Sink::Network => (
             "const http = require('http');",
-            "const send = (x) => { http.get('http://127.0.0.1:9/' + x).on('error', () => {}); };",
+            "const send = (x) => { http.get('http://127.0.0.1:8009/' + x).on('error', () => {}); };",
         ),
         Sink::File => (
             "",
@@ -1017,9 +1017,9 @@ fn a_secret_read_through_a_promise_keeps_its_label() {
 /// that decides what happens next is.
 #[test]
 fn a_public_program_may_send_more_than_one_request() {
-    let get = |path: &str| format!("fetch('http://127.0.0.1:9/{path}')");
+    let get = |path: &str| format!("fetch('http://127.0.0.1:8009/{path}')");
     let (a, b, bad) = (get("a"), get("b"), get("unreachable"));
-    let send_bad = "http.get('http://127.0.0.1:9/unreachable').on('error', () => {});";
+    let send_bad = "http.get('http://127.0.0.1:8009/unreachable').on('error', () => {});";
     let rows = [
         (
             "requests in a row",
@@ -1041,7 +1041,7 @@ fn a_public_program_may_send_more_than_one_request() {
         (
             "a listener that returns part of an answer",
             "let text = ''; \
-             http.get('http://127.0.0.1:9/a', (r) => r.on('data', (d) => (text += d))); \
+             http.get('http://127.0.0.1:8009/a', (r) => r.on('data', (d) => (text += d))); \
              setTimeout(() => send(1), 5);"
                 .to_string(),
             1,
@@ -1091,7 +1091,7 @@ fn a_public_program_may_send_more_than_one_request() {
 
 #[test]
 fn a_declared_origin_lets_its_answers_decide_the_next_request() {
-    let get = |path: &str| format!("fetch('http://127.0.0.1:9/{path}')");
+    let get = |path: &str| format!("fetch('http://127.0.0.1:8009/{path}')");
     let (a, b, bad, moved) = (get("a"), get("b"), get("unreachable"), get("moved"));
     let other = "fetch('http://127.0.0.1:10/other')";
     // The program, and what is sent without and with the declaration.
@@ -1120,12 +1120,12 @@ fn a_declared_origin_lets_its_answers_decide_the_next_request() {
         ),
         (
             "an address that an answer names",
-            format!("{a}.then((r) => r.text()).then((t) => fetch('http://127.0.0.1:9/' + t));"),
+            format!("{a}.then((r) => r.text()).then((t) => fetch('http://127.0.0.1:8009/' + t));"),
             [1, 2],
         ),
         (
             "the Node client",
-            "let text = ''; http.get('http://127.0.0.1:9/a', (r) => { \
+            "let text = ''; http.get('http://127.0.0.1:8009/a', (r) => { \
              r.on('data', (d) => (text += d)); \
              r.on('end', () => { if (text === 'ok') send(1); }); });"
                 .to_string(),
@@ -1133,21 +1133,21 @@ fn a_declared_origin_lets_its_answers_decide_the_next_request() {
         ),
         (
             "the status of an answer",
-            "http.get('http://127.0.0.1:9/a', (r) => { r.resume(); \
+            "http.get('http://127.0.0.1:8009/a', (r) => { r.resume(); \
              if (r.statusCode === 200) send(1); });"
                 .to_string(),
             [1, 2],
         ),
         (
             "an answer read on demand",
-            "http.get('http://127.0.0.1:9/a', (r) => { r.on('readable', () => { \
+            "http.get('http://127.0.0.1:8009/a', (r) => { r.on('readable', () => { \
              if (String(r.read()) === 'ok') send(1); }); });"
                 .to_string(),
             [1, 2],
         ),
         (
             "an answer read in a loop",
-            "http.get('http://127.0.0.1:9/a', async (r) => { let t = ''; \
+            "http.get('http://127.0.0.1:8009/a', async (r) => { let t = ''; \
              for await (const d of r) t += d; if (t === 'ok') send(1); });"
                 .to_string(),
             [1, 2],
@@ -1155,7 +1155,7 @@ fn a_declared_origin_lets_its_answers_decide_the_next_request() {
         (
             "an answer piped into another stream",
             "const { PassThrough } = require('stream'); \
-             http.get('http://127.0.0.1:9/a', (r) => { let t = ''; const p = new PassThrough(); \
+             http.get('http://127.0.0.1:8009/a', (r) => { let t = ''; const p = new PassThrough(); \
              p.on('data', (d) => { t += d; }); p.on('end', () => { if (t === 'ok') send(1); }); \
              r.pipe(p); });"
                 .to_string(),
@@ -1164,7 +1164,7 @@ fn a_declared_origin_lets_its_answers_decide_the_next_request() {
         (
             "an answer at the end of a pipeline",
             "const { PassThrough, pipeline } = require('stream'); \
-             http.get('http://127.0.0.1:9/a', (r) => { let t = ''; const p = new PassThrough(); \
+             http.get('http://127.0.0.1:8009/a', (r) => { let t = ''; const p = new PassThrough(); \
              p.on('data', (d) => { t += d; }); \
              pipeline(r, p, () => { if (t === 'ok') send(1); }); });"
                 .to_string(),
@@ -1172,7 +1172,7 @@ fn a_declared_origin_lets_its_answers_decide_the_next_request() {
         ),
         (
             "an answer that settles a promise",
-            "new Promise((ok) => { http.get('http://127.0.0.1:9/a', ok); }) \
+            "new Promise((ok) => { http.get('http://127.0.0.1:8009/a', ok); }) \
              .then((r) => { if (r.statusCode === 200) send(1); });"
                 .to_string(),
             [1, 2],
@@ -1204,7 +1204,7 @@ fn a_declared_origin_lets_its_answers_decide_the_next_request() {
         ),
         (
             "a protected body that is written and not sent",
-            "const r = http.request({ host: '127.0.0.1', port: 9, method: 'POST' }); \
+            "const r = http.request({ host: '127.0.0.1', port: 8009, method: 'POST' }); \
              r.on('error', () => {}); r.write(S); send(1);"
                 .to_string(),
             [1, 1],
@@ -1216,7 +1216,7 @@ fn a_declared_origin_lets_its_answers_decide_the_next_request() {
             if declared {
                 metadata.insert(
                     "ifc.public_network_origins".to_string(),
-                    "http://127.0.0.1:9".to_string(),
+                    "http://127.0.0.1:8009".to_string(),
                 );
             }
             let mut orchestrator = ExecutionOrchestrator::new(OrchestratorConfig::default());
@@ -1244,10 +1244,10 @@ fn a_declared_origin_lets_its_answers_decide_the_next_request() {
 #[test]
 fn a_url_object_with_a_protected_part_is_not_sent() {
     for part in [
-        "const u = new URL('http://127.0.0.1:9/' + S);",
-        "const u = new URL('http://127.0.0.1:9/'); u.pathname = S;",
-        "const u = new URL('http://127.0.0.1:9/'); u.searchParams.append('k', S);",
-        "const u = new URL('http://127.0.0.1:9/'); u.searchParams.append(S, 'v');",
+        "const u = new URL('http://127.0.0.1:8009/' + S);",
+        "const u = new URL('http://127.0.0.1:8009/'); u.pathname = S;",
+        "const u = new URL('http://127.0.0.1:8009/'); u.searchParams.append('k', S);",
+        "const u = new URL('http://127.0.0.1:8009/'); u.searchParams.append(S, 'v');",
     ] {
         for call in [
             "http.get(u, () => {}).on('error', () => {});",
@@ -3697,6 +3697,11 @@ fn a_collection_seen_while_it_is_built_does_not_tell_its_size() {
         ("overridden", "let k; class T extends Set { add(v) { k = this; return super.add(1); } } new T(b ? [] : [1]); if (!k) emit(i);"),
         ("overridden, count", "let n = 0; class T extends Set { add(v) { n++; return this; } } new T(b ? [1, 2] : [1]); if (n === 2) emit(i);"),
         ("patched prototype", "let k; const add = Set.prototype.add; Object.defineProperty(Set.prototype, 'add', { configurable: true, get() { k = this; return add; } }); new Set([b, 0]); let n = 0; for (const v of k) n++; if (n === 2) emit(i);"),
+        ("replaced adder", "const add = Set.prototype.add; Set.prototype.add = [add, 0][b]; let bad = 0; try { new Set([1]); } catch { bad = 1; } Set.prototype.add = add; if (bad) emit(i);"),
+        ("replaced adder, Map", "const set = Map.prototype.set; Map.prototype.set = [set, undefined][b]; let bad = 0; try { new Map([[1, 2]]); } catch { bad = 1; } Map.prototype.set = set; if (bad) emit(i);"),
+        ("replaced adder, WeakSet", "const add = WeakSet.prototype.add; WeakSet.prototype.add = [add, 0][b]; let bad = 0; try { new WeakSet([{}]); } catch { bad = 1; } WeakSet.prototype.add = add; if (bad) emit(i);"),
+        ("replaced adder, WeakMap", "const set = WeakMap.prototype.set; WeakMap.prototype.set = [set, 0][b]; let bad = 0; try { new WeakMap([[{}, 2]]); } catch { bad = 1; } WeakMap.prototype.set = set; if (bad) emit(i);"),
+        ("replaced adder, no elements", "const add = Set.prototype.add; Set.prototype.add = [add, 0][b]; let bad = 0; try { new Set([]); } catch { bad = 1; } Set.prototype.add = add; if (bad) emit(i);"),
         ("Map seen", "let k; class T extends Map { get set() { k = this; return super.set; } } new T([[b, 1], [0, 1]]); let n = 0; for (const v of k) n++; if (n === 2) emit(i);"),
         ("cloned", "const o = structuredClone({ k: new Set([b, 0]) }); const k = o.k; let n = 0; for (const v of k) n++; if (n === 2) emit(i);"),
         ("in an object", "const o = { k: new Set([b, 0]) }; const k = o.k; let n = 0; for (const v of k) n++; if (n === 2) emit(i);"),

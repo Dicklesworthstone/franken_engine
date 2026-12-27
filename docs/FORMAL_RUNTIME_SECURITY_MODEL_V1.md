@@ -120,7 +120,8 @@ An observer then learns at most where the sequence stops: `log2(n + 1)` bits for
 `n` outputs, and more over repeated runs. This is an argument about the rule,
 checked by generated pairs of runs and by hand-written programs. It is not a
 machine-checked proof, and completeness of the reviewed builtin list is assumed.
-Budget exhaustion, the virtual clock and real time are outside it.
+Budget exhaustion, the virtual clock, real time and the counts in a run's report,
+such as `instructions_executed`, are outside it.
 
 ## What the Network Answers
 

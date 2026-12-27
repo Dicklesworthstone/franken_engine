@@ -1008,13 +1008,22 @@ impl InterpreterCore {
         } else {
             "add"
         };
-        let adder = self.proxy_aware_get_property(
+        // The constructor throws, or runs the program's code, as this member
+        // says. Neither is labelled, so what chose the member counts for the
+        // run.
+        let before = self.take_pending_hostcall_result_label();
+        let read = self.proxy_aware_get_property(
             module,
             collection_id,
             key,
             Value::Object(collection_id),
             0,
-        )?;
+        );
+        if let Some(chosen) = self.pending_hostcall_result_label.clone() {
+            self.raise_run_label(&chosen)?;
+        }
+        self.join_into_pending_hostcall_result_label(before)?;
+        let adder = read?;
         if !adder.is_callable() {
             let shown = self.value_in_message(module, &adder);
             let holder = self.value_in_message(module, &Value::Object(collection_id));

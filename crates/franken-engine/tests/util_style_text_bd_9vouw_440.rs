@@ -2,11 +2,15 @@
 //! their non-enumerable aliases), util.styleText(format, text),
 //! util.stripVTControlCharacters(str) and util.toUSVString(input). Each
 //! was missing: colors undefined, the functions "expected function, got
-//! undefined". Expected lines are Node v22.2.0's, including its
-//! ERR_INVALID_ARG_TYPE / ERR_INVALID_ARG_VALUE texts.
+//! undefined". Expected lines are Node v22.24.0's, including its
+//! ERR_INVALID_ARG_TYPE / ERR_INVALID_ARG_VALUE texts. There the text
+//! gets its style only when it goes to a terminal, or when it is asked for
+//! with `validateStream: false` (bd-ltxwg).
 
 use std::process::Command;
 
+#[path = "support/as_node.rs"]
+mod as_node;
 #[path = "support/persistent_scratch_dir.rs"]
 mod persistent_scratch_dir;
 
@@ -39,9 +43,9 @@ const EXPECTED: &[&str] = &[
     "colors grey alias = [90,39]",
     "colors proto = null",
     "colors names = 56",
-    "styleText red = \"\\u001b[31mx\\u001b[39m\"",
-    "styleText array = \"\\u001b[1m\\u001b[4my\\u001b[24m\\u001b[22m\"",
-    "styleText alias = \"\\u001b[90mg\\u001b[39m\"",
+    "styleText red = \"x\"",
+    "styleText array = \"y\"",
+    "styleText alias = \"g\"",
     "styleText empty = \"e\"",
     "styleText bad format ! TypeError ERR_INVALID_ARG_VALUE The argument 'format' must be one of: 'reset', 'bold', 'dim', 'italic', 'underline', 'blink', 'inverse', 'hidden', 'strikethrough', 'doubleunderline', 'black', 'red', 'green', 'yellow', 'blue', 'magenta', 'cyan', 'white', 'bgBlack', 'bgRed', 'bgGreen', 'bgYellow', 'bgBlue', 'bgMagenta', 'bgCyan', 'bgWhite', 'framed', 'overlined', 'gray', 'redBright', 'greenBright', 'yellowBright', 'blueBright', 'magentaBright', 'cyanBright', 'whiteBright', 'bgGray', 'bgRedBright', 'bgGreenBright', 'bgYellowBright', 'bgBlueBright', 'bgMagentaBright', 'bgCyanBright', 'bgWhiteBright'. Received 'nope'",
     "styleText bad in array ! TypeError ERR_INVALID_ARG_VALUE The argument 'format' must be one of: 'reset', 'bold', 'dim', 'italic', 'underline', 'blink', 'inverse', 'hidden', 'strikethrough', 'doubleunderline', 'black', 'red', 'green', 'yellow', 'blue', 'magenta', 'cyan', 'white', 'bgBlack', 'bgRed', 'bgGreen', 'bgYellow', 'bgBlue', 'bgMagenta', 'bgCyan', 'bgWhite', 'framed', 'overlined', 'gray', 'redBright', 'greenBright', 'yellowBright', 'blueBright', 'magentaBright', 'cyanBright', 'whiteBright', 'bgGray', 'bgRedBright', 'bgGreenBright', 'bgYellowBright', 'bgBlueBright', 'bgMagentaBright', 'bgCyanBright', 'bgWhiteBright'. Received 5",
@@ -86,4 +90,11 @@ fn util_colors_style_text_and_strip_match_node() {
         .flat_map(|message| message.split('\n').map(str::to_string))
         .collect();
     assert_eq!(printed, EXPECTED);
+}
+
+/// Styles inside styles, streams, hexadecimal colors and every refusal, as
+/// Node v22.24.0, v24.24.0 and v26.15.1 answer (bd-ltxwg).
+#[test]
+fn style_text_looks_at_the_stream_as_in_three_releases_of_node() {
+    as_node::matches_node("style_text", "style", &[]);
 }

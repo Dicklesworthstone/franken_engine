@@ -189,23 +189,103 @@
     error.code = 'ERR_INVALID_ARG_VALUE';
     return error;
   }
-  function styleText(format, text) {
-    if (typeof text !== 'string') {
-      throw invalidArgType('text', 'string', text);
+  // Where a style inside `text` ends, the one around it goes on. The end of
+  // bold also ends dim and the other way round, so there it is kept.
+  function reopenStyle(text, open, close, keepsClose) {
+    var shown = '';
+    var from = 0;
+    for (var end = text.indexOf(close); end !== -1; end = text.indexOf(close, from)) {
+      var next = end + close.length;
+      if (next === text.length) { break; }
+      shown += text.slice(from, keepsClose ? next : end) + open;
+      from = next;
     }
+    return shown + text.slice(from);
+  }
+  // [red, green, blue] of '#rgb' and '#rrggbb', which Node knows since 24.
+  function hexColor(format) {
+    if (!/^#(?:[0-9a-fA-F]{3}|[0-9a-fA-F]{6})$/.test(format)) { return undefined; }
+    var digits = format.length === 4 ? format.replace(/[^#]/g, '$&$&') : format;
+    return [1, 3, 5].map(function (at) { return +('0x' + digits.slice(at, at + 2)); });
+  }
+  function applyStyles(format, text, plain) {
     var formats = Array.isArray(format) ? format : [format];
     var left = '';
     var right = '';
+    var shown = text;
     for (var i = 0; i < formats.length; i++) {
-      var codes = inspect.colors[formats[i]];
-      if (codes === undefined || codes === null) {
-        throw invalidOneOf('format', formats[i], Object.keys(inspect.colors));
+      var key = formats[i];
+      var codes;
+      if (key === 'none') { continue; }
+      if (nodeMajor >= 24 && typeof key === 'string' && key[0] === '#') {
+        var color = hexColor(key);
+        if (color === undefined) {
+          var error = new TypeError("The argument 'format' must be a valid hex color (#RGB or #RRGGBB). Received " +
+            inspect(key));
+          error.code = 'ERR_INVALID_ARG_VALUE';
+          throw error;
+        }
+        codes = ['38;2;' + color.join(';'), 39];
+      } else {
+        codes = inspect.colors[key];
       }
-      left += escapeStyleCode(codes[0]);
-      right = escapeStyleCode(codes[1]) + right;
+      if (!codes) {
+        throw invalidOneOf('format', key,
+          nodeMajor >= 24 ? Object.getOwnPropertyNames(inspect.colors) : Object.keys(inspect.colors));
+      }
+      var open = escapeStyleCode(codes[0]);
+      var close = escapeStyleCode(codes[1]);
+      left += open;
+      right = close + right;
+      if (!plain) { shown = reopenStyle(shown, open, close, codes[0] === 1 || codes[0] === 2); }
     }
-    return left + text + right;
+    return plain ? text : left + shown + right;
   }
+  function isStyleStream(stream) {
+    return !!stream && !!(stream._readableState || stream._writableState ||
+      typeof stream.on === 'function' && (typeof stream.write === 'function' || typeof stream.pipe === 'function') ||
+      typeof stream.getReader === 'function' && typeof stream.pipeThrough === 'function' &&
+        typeof stream.cancel === 'function' ||
+      typeof stream.getWriter === 'function' && typeof stream.abort === 'function');
+  }
+  // Whether text for `stream` stays without colors. The standard output, which
+  // counts when no stream is given, is never a terminal here.
+  function staysPlain(validateStream, stream) {
+    if (typeof validateStream !== 'boolean') {
+      throw invalidArgType('options.validateStream', 'boolean', validateStream);
+    }
+    if (!validateStream) { return false; }
+    if (stream === undefined) { return true; }
+    if (!isStyleStream(stream)) {
+      var error = new TypeError('The "stream" argument must be an instance of ReadableStream, WritableStream, ' +
+        'or Stream. Received ' + specificType(stream));
+      error.code = 'ERR_INVALID_ARG_TYPE';
+      throw error;
+    }
+    return !(stream.isTTY && (typeof stream.getColorDepth !== 'function' || stream.getColorDepth() > 2));
+  }
+  function validateStyledText(text) {
+    if (typeof text !== 'string') { throw invalidArgType('text', 'string', text); }
+  }
+  var styleText = nodeMajor >= 24 ? function styleText(format, text, options) {
+    var given = options === undefined || options === null ? {} : options;
+    var validateStream = given.validateStream;
+    if (validateStream === undefined || validateStream === null) { validateStream = true; }
+    // One known style without a stream to look at skips the other checks.
+    if (!validateStream && typeof format === 'string' && typeof text === 'string' &&
+        (format === 'none' || inspect.colors[format] || hexColor(format))) {
+      return applyStyles(format, text, false);
+    }
+    validateStyledText(text);
+    if (options !== undefined && (typeof options !== 'object' || options === null || Array.isArray(options))) {
+      throw invalidArgType('options', 'object', options);
+    }
+    var stream = given.stream;
+    return applyStyles(format, text, staysPlain(validateStream, stream === null ? undefined : stream));
+  } : function styleText(format, text, { validateStream = true, stream } = {}) {
+    validateStyledText(text);
+    return applyStyles(format, text, staysPlain(validateStream, stream));
+  };
   // Node's ANSI escape pattern (internal/util/inspect.js).
   var ansi = new RegExp('[\\u001B\\u009B][[\\]()#;?]*' +
     '(?:(?:(?:(?:;[-a-zA-Z\\d\\/\\#&.:=?%@~_]+)*' +

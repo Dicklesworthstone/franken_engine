@@ -389,6 +389,174 @@ fn parser_max_tokens_flag_is_validated_and_documented_bd_9vouw_58() {
     assert!(String::from_utf8_lossy(&run_help.stdout).contains("--parser-max-tokens"));
 }
 
+/// Every command names the option that raises the limit a file goes over, also
+/// when the file is a module that the program loads, and accepts that option.
+#[test]
+fn a_file_over_a_limit_names_the_option_that_raises_it() {
+    let dir = temp_dir("fe_limit_hints");
+    let write = |name: &str, text: String| {
+        let path = dir.join(name);
+        fs::write(&path, text).expect("write source");
+        path
+    };
+    let tokens = write("tokens.js", large_source());
+    let bytes = write(
+        "bytes.js",
+        format!("var s = 1;\n// {}\n", "x".repeat(1 << 20)),
+    );
+    let manifest = write(
+        "manifest.json",
+        serde_json::json!({
+            "schema_version": "franken-engine.agent-sandbox-manifest.v1",
+            "agent_id": "limits",
+            "tool_grants": [
+                { "tool_name": "print", "capability_tag": "console" },
+                { "tool_name": "load", "capability_tag": "module_load" },
+            ],
+        })
+        .to_string(),
+    );
+    for (large, flag, value) in [
+        (&tokens, "--parser-max-tokens", "200000"),
+        (&bytes, "--max-source-bytes", "2000000"),
+    ] {
+        let name = large
+            .file_stem()
+            .and_then(|name| name.to_str())
+            .expect("name");
+        let loads = write(
+            &format!("loads_{name}.cjs"),
+            format!("require('./{name}.js'); console.log('loaded');"),
+        );
+        let out = dir.join(format!("{name}.artifact.json"));
+        let run = |input| {
+            let budget = ["--instruction-budget", "10000000"];
+            [
+                &["run", "--extension-id", "x", "--input", input][..],
+                &budget,
+            ]
+            .concat()
+        };
+        let sandbox = |input| {
+            let budget = ["--instruction-budget", "10000000"];
+            let manifest = utf8(&manifest);
+            [
+                &["agent-sandbox", "--manifest", manifest, "--input", input][..],
+                &budget,
+            ]
+            .concat()
+        };
+        for (what, args) in [
+            ("run", run(utf8(large))),
+            ("run, module", run(utf8(&loads))),
+            ("sandbox", sandbox(utf8(large))),
+            ("sandbox, module", sandbox(utf8(&loads))),
+            ("check", vec!["check", utf8(large), "--goal", "script"]),
+            (
+                "compile",
+                vec![
+                    "compile",
+                    "--input",
+                    utf8(large),
+                    "--goal",
+                    "script",
+                    "--out",
+                    utf8(&out),
+                ],
+            ),
+        ] {
+            let refused = frankenctl(&args);
+            let text = stderr_of(&refused);
+            assert_eq!(refused.status.code(), Some(2), "{what} {name}: {text}");
+            assert!(
+                text.contains(&format!("hint: raise this limit with {flag} <n>")),
+                "{what} {name}: {text}"
+            );
+            let accepted = frankenctl(&[&args[..], &[flag, value]].concat());
+            assert_eq!(
+                accepted.status.code(),
+                Some(0),
+                "{what} {name} with {flag}: {}",
+                stderr_of(&accepted)
+            );
+        }
+    }
+    // `check` that was to write a witness ends with another error.
+    let witness = dir.join("witness.json");
+    let text = stderr_of(&frankenctl(&[
+        "check",
+        utf8(&tokens),
+        "--goal",
+        "script",
+        "--emit-witness",
+        utf8(&witness),
+        "--witness-signing-key",
+        "none.seed",
+        "--witness-epoch",
+        "1",
+    ]));
+    assert!(
+        text.contains("cannot emit PLAS capability witness")
+            && text.contains("hint: raise this limit with --parser-max-tokens <n>"),
+        "{text}"
+    );
+    // Another kind of error names no option.
+    let broken = write("broken.js", "var = 1;".to_string());
+    let text = stderr_of(&frankenctl(&[
+        "run",
+        "--extension-id",
+        "x",
+        "--input",
+        utf8(&broken),
+    ]));
+    assert!(
+        text.contains("run failed") && !text.contains("hint:"),
+        "{text}"
+    );
+}
+
+/// The sandbox records its token budget, and strict replay parses with it.
+#[test]
+fn a_sandbox_report_replays_with_its_token_budget() {
+    let dir = temp_dir("fe_sandbox_tokens");
+    let source = dir.join("large.js");
+    fs::write(&source, large_source()).expect("write source");
+    let manifest = dir.join("manifest.json");
+    fs::write(
+        &manifest,
+        r#"{"schema_version":"franken-engine.agent-sandbox-manifest.v1","agent_id":"limits","tool_grants":[{"tool_name":"print","capability_tag":"console"}]}"#,
+    )
+    .expect("write manifest");
+    let report = dir.join("report.json");
+    let ran = frankenctl(&[
+        "agent-sandbox",
+        "--manifest",
+        utf8(&manifest),
+        "--input",
+        utf8(&source),
+        "--parser-max-tokens",
+        "200000",
+        "--instruction-budget",
+        "10000000",
+        "--out",
+        utf8(&report),
+    ]);
+    assert!(ran.status.success(), "{}", stderr_of(&ran));
+    let written: serde_json::Value =
+        serde_json::from_slice(&fs::read(&report).expect("read report")).expect("report json");
+    let replay = &written["replay"]["replay_input"];
+    assert_eq!(replay["parser_max_token_count"], 200_000);
+    let again = frankenctl(&[
+        "replay",
+        "run",
+        "--trace",
+        utf8(&report),
+        "--mode",
+        "strict",
+    ]);
+    assert!(again.status.success(), "{}", stderr_of(&again));
+}
+
 #[test]
 fn event_loop_turns_follow_the_instruction_budget_bd_9vouw_58() {
     let dir = temp_dir("fe_run_turns");

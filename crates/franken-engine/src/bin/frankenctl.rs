@@ -104,9 +104,7 @@ use frankenengine_engine::non_use_certificate::{
 use frankenengine_engine::package_intake::{
     PackageIntakeOutcome, PackageIntakeReport, goal_of_file, goal_of_package_file, onboard_package,
 };
-use frankenengine_engine::parser::{
-    CanonicalEs2020Parser, ParseBudgetKind, ParseEventIr, ParserOptions,
-};
+use frankenengine_engine::parser::{CanonicalEs2020Parser, ParseEventIr, ParserOptions};
 use frankenengine_engine::parser_oracle::{
     DEFAULT_FIXTURE_CATALOG_PATH, OracleGateMode, OraclePartition, ParserOracleConfig,
     run_parser_oracle,
@@ -427,6 +425,7 @@ struct CheckArgs {
     input: PathBuf,
     parse_goal: ParseGoal,
     commonjs_entry: bool,
+    parser_options: ParserOptions,
     format: CheckOutputFormat,
     policy: CheckPolicySelection,
     /// Optional bundle directory for `run_manifest.json` + `events.jsonl`.
@@ -589,9 +588,8 @@ struct RunArgs {
     witness_mode: frankenengine_engine::deterministic_replay::WitnessMode,
 }
 
-/// Upper bound for `--parser-max-tokens` in run and compile. The source-byte
-/// budget still applies, so this only keeps an operator typo from removing
-/// the bound.
+/// Upper bound for `--parser-max-tokens`. The source-byte budget still
+/// applies, so this only keeps an operator typo from removing the bound.
 const MAX_RUN_PARSER_TOKEN_COUNT: u64 = 1 << 24;
 
 /// Upper bound for `frankenctl run --instruction-budget`. Budget exhaustion
@@ -739,7 +737,7 @@ impl ExecutionOverrides {
     }
 
     /// Parser options for a CLI execution, with the `--max-source-bytes`
-    /// override. `run --parser-max-tokens` overrides the token budget.
+    /// override. `--parser-max-tokens` overrides the token budget.
     fn parser_options(&self) -> ParserOptions {
         let mut options = ParserOptions::for_programs();
         if let Some(max_source_bytes) = self.max_source_bytes {
@@ -775,6 +773,9 @@ struct AgentSandboxArgs {
     /// Interpreter instruction budget override (bd-9vouw.58); same bound and
     /// semantics as `run --instruction-budget`.
     instruction_budget: Option<u64>,
+    /// Parser token budget override; same bound and semantics as
+    /// `--parser-max-tokens`.
+    parser_max_token_count: Option<u64>,
     /// Resource limits and version-sensitive built-ins for this run.
     overrides: ExecutionOverrides,
     egress: EgressArgs,
@@ -3229,6 +3230,7 @@ fn parse_check_command(args: &[String]) -> Result<CommandSpec, String> {
 
     let mut input: Option<PathBuf> = None;
     let mut goal: Option<ParseGoal> = None;
+    let mut parser_options = ParserOptions::for_programs();
     let mut format = CheckOutputFormat::Human;
     let mut policy = CheckPolicySelection::Default;
     let mut out: Option<PathBuf> = None;
@@ -3243,6 +3245,14 @@ fn parse_check_command(args: &[String]) -> Result<CommandSpec, String> {
             "--goal" => goal = Some(parse_goal(&next_arg(args, &mut index, "--goal")?)?),
             "--format" => {
                 format = parse_check_output_format(&next_arg(args, &mut index, "--format")?)?
+            }
+            "--parser-max-tokens" => {
+                parser_options.budget.max_token_count =
+                    next_bounded_limit(args, &mut index, MAX_RUN_PARSER_TOKEN_COUNT)?;
+            }
+            "--max-source-bytes" => {
+                parser_options.budget.max_source_bytes =
+                    next_bounded_limit(args, &mut index, MAX_RUN_SOURCE_BYTES)?;
             }
             "--policy" => {
                 policy = match next_arg(args, &mut index, "--policy")?.as_str() {
@@ -3284,13 +3294,14 @@ fn parse_check_command(args: &[String]) -> Result<CommandSpec, String> {
     }
 
     let (parse_goal, commonjs_entry) = goal.map_or_else(
-        || goal_of_file(&input, &ParserOptions::for_programs()),
+        || goal_of_file(&input, &parser_options),
         |goal| (goal, false),
     );
     Ok(CommandSpec::Check(CheckArgs {
         input,
         parse_goal,
         commonjs_entry,
+        parser_options,
         format,
         policy,
         out,
@@ -4010,6 +4021,7 @@ fn parse_agent_sandbox_command(args: &[String]) -> Result<CommandSpec, String> {
     let mut certificate_out: Option<PathBuf> = None;
     let mut cell_close_budget_ms: Option<u64> = None;
     let mut instruction_budget: Option<u64> = None;
+    let mut parser_max_token_count: Option<u64> = None;
     let mut egress = EgressArgs::default();
     let mut package = PackageArgs::default();
 
@@ -4065,6 +4077,13 @@ fn parse_agent_sandbox_command(args: &[String]) -> Result<CommandSpec, String> {
             "--instruction-budget" => {
                 instruction_budget = Some(parse_instruction_budget_flag(args, &mut index)?);
             }
+            "--parser-max-tokens" => {
+                parser_max_token_count = Some(next_bounded_limit(
+                    args,
+                    &mut index,
+                    MAX_RUN_PARSER_TOKEN_COUNT,
+                )?);
+            }
             flag => {
                 if !signing.parse_flag(args, &mut index)?
                     && !egress.parse_flag(args, &mut index)?
@@ -4083,8 +4102,12 @@ fn parse_agent_sandbox_command(args: &[String]) -> Result<CommandSpec, String> {
         manifest.ok_or_else(|| "agent-sandbox requires --manifest <manifest.json>".to_string())?;
     let input = input.ok_or_else(|| "agent-sandbox requires --input <generated.js>".to_string())?;
     let goal_given = goal.is_some();
+    let mut parser_options = overrides.parser_options();
+    if let Some(tokens) = parser_max_token_count {
+        parser_options.budget.max_token_count = tokens;
+    }
     let (parse_goal, commonjs_entry) =
-        goal.unwrap_or_else(|| goal_of_file(&input, &overrides.parser_options()));
+        goal.unwrap_or_else(|| goal_of_file(&input, &parser_options));
     if certificate_out.is_some() && data_contract.is_none() {
         return Err("--certificate-out requires --data-contract <contract.json>".to_string());
     }
@@ -4105,6 +4128,7 @@ fn parse_agent_sandbox_command(args: &[String]) -> Result<CommandSpec, String> {
         certificate_out,
         cell_close_budget_ms,
         instruction_budget,
+        parser_max_token_count,
         overrides,
         egress: egress.finish()?,
     })))
@@ -6115,7 +6139,8 @@ fn execute_compile(args: CompileArgs) -> Result<i32, String> {
         args.parse_goal,
         &args.parser_options,
     );
-    let syntax_tree = parse_result.map_err(|error| format!("parse failed: {error}"))?;
+    let syntax_tree =
+        parse_result.map_err(|error| with_parser_limit_hint(format!("parse failed: {error}")))?;
 
     let ir0 = Ir0Module::from_syntax_tree_with_source(
         syntax_tree,
@@ -6596,8 +6621,16 @@ fn execute_check(args: CheckArgs) -> Result<i32, String> {
         source_label.as_str(),
         args.parse_goal,
         args.commonjs_entry,
+        &args.parser_options,
     )
     .with_capability_policy(policy_id, granted_capabilities);
+    if let Some(hint) = report
+        .fail_closed_reason
+        .as_deref()
+        .and_then(parser_limit_hint)
+    {
+        eprintln!("{hint}");
+    }
 
     if let Some(witness_path) = args.emit_witness.as_ref() {
         if report.outcome() != CheckOutcome::Clean {
@@ -8156,6 +8189,7 @@ mod configured_evidence_tests {
             certificate_out: None,
             cell_close_budget_ms: None,
             instruction_budget: None,
+            parser_max_token_count: None,
             overrides: ExecutionOverrides::default(),
             egress: EgressArgs::default(),
         }
@@ -10903,6 +10937,9 @@ fn execute_agent_sandbox(mut args: AgentSandboxArgs) -> Result<i32, String> {
     if let Some(cell_close_budget_ms) = args.cell_close_budget_ms {
         orchestrator_config.cell_close_budget_ms = cell_close_budget_ms;
     }
+    if let Some(tokens) = args.parser_max_token_count {
+        orchestrator_config.parser_options.budget.max_token_count = tokens;
+    }
     if let Some(configured) = configured_evidence.as_ref() {
         orchestrator_config.epoch = configured.snapshot.current_epoch;
     }
@@ -10982,7 +11019,7 @@ fn execute_agent_sandbox(mut args: AgentSandboxArgs) -> Result<i32, String> {
                 out: args.out.as_deref(),
                 parse_goal: args.parse_goal,
                 instruction_budget: args.instruction_budget,
-                parser_max_token_count: None,
+                parser_max_token_count: args.parser_max_token_count,
                 overrides: args.overrides.clone(),
                 commonjs_entry,
                 profile_execution: false,
@@ -11122,7 +11159,7 @@ fn execute_agent_sandbox(mut args: AgentSandboxArgs) -> Result<i32, String> {
         egress: Some(egress_gate.replay_record()),
         instruction_budget: args.instruction_budget,
         clock_epoch_ms: None,
-        parser_max_token_count: None,
+        parser_max_token_count: args.parser_max_token_count,
         overrides: args.overrides,
         commonjs_entry,
         profile_execution: false,
@@ -13973,21 +14010,42 @@ fn format_orchestration_error(command: &str, input: &Path, error: &OrchestratorE
              the manifest lists in `environment`",
         );
     }
-    if command == "run"
-        && let OrchestratorError::Parse(parse_error) = error.primary_error()
-        && let Some(witness) = parse_error.witness.as_deref()
-        && witness.budget_kind == Some(ParseBudgetKind::TokenCount)
+    if matches!(command, "run" | "agent-sandbox")
+        && matches!(
+            error.primary_error(),
+            OrchestratorError::Parse(_)
+                | OrchestratorError::Interpreter(InterpreterError::ModuleParseFailed { .. })
+        )
     {
-        detail.push_str(
-            format!(
-                "\nhint: the parser token budget is {}; raise it with --parser-max-tokens <n> \
-                 (at most {MAX_RUN_PARSER_TOKEN_COUNT})",
-                witness.max_token_count
-            )
-            .as_str(),
-        );
+        detail = with_parser_limit_hint(detail);
     }
     detail
+}
+
+/// `text` and, on a line of its own, the option that raises the limit it names.
+fn with_parser_limit_hint(mut text: String) -> String {
+    if let Some(hint) = parser_limit_hint(&text) {
+        text.push('\n');
+        text.push_str(&hint);
+    }
+    text
+}
+
+/// The option that raises the limit which a file, or a module that it loads,
+/// goes over. `text` is the error of the parser or of the module loader.
+fn parser_limit_hint(text: &str) -> Option<String> {
+    let (flag, most) = if text.contains("BudgetExceeded: token budget exceeded") {
+        ("--parser-max-tokens", MAX_RUN_PARSER_TOKEN_COUNT)
+    } else if text.contains("BudgetExceeded: source byte budget exceeded")
+        || text.contains("exceeds the configured parser source-byte budget")
+    {
+        ("--max-source-bytes", MAX_RUN_SOURCE_BYTES)
+    } else {
+        return None;
+    };
+    Some(format!(
+        "hint: raise this limit with {flag} <n> (at most {most})"
+    ))
 }
 
 /// Whether the program was stopped for want of `capability`.
@@ -23297,6 +23355,7 @@ fn check_usage() -> String {
         "  frankenctl check <file> [--goal script|module] [--format human|json] [--out <bundle-dir>]",
         "      [--policy default|strict|<manifest.json>]",
         "      [--emit-witness <draft.json> --witness-signing-key <private.seed> --witness-epoch <n>]",
+        "      [--parser-max-tokens <n>] [--max-source-bytes <n>]",
         "  frankenctl check --input <file> [--format json] [--out <bundle-dir>]",
         "  Without --goal, <file> is read as frankenctl run reads it, which is as Node",
         "  does: see frankenctl run --help.",
@@ -23629,7 +23688,7 @@ fn agent_sandbox_usage() -> String {
         "      [--data-contract <contract.json>] [--purpose <purpose>] [--certificate-out <bundle-dir>]",
         "      [--cell-close-budget-ms <n>] [--instruction-budget <n>] [--max-heap-objects <n>]",
         "      [--max-heap-bytes <n>] [--max-console-entries <n>] [--max-source-bytes <n>]",
-        "      [--node-builtins node22|node24|node26] [--ifc-audit]",
+        "      [--parser-max-tokens <n>] [--node-builtins node22|node24|node26] [--ifc-audit]",
         "      [--egress-request-out <pending.json>]",
         "      [--egress-approval <approval.json>... --egress-approver <64-hex public key>",
         "       --egress-key <egress.key>]",
@@ -23691,6 +23750,9 @@ fn agent_sandbox_usage() -> String {
         "",
         "  \"allow_generated_code\": true in the manifest lets the program compile",
         "  text into functions, as `run --allow-generated-code` does.",
+        "",
+        "  --parser-max-tokens overrides the parser token budget for the program and",
+        "  the modules it loads, as it does for `frankenctl run`.",
         "",
         "  What the network answers is labelled internal, and a program that lets",
         "  such an answer decide anything sends no further request. If an origin",

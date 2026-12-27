@@ -19227,7 +19227,9 @@ impl InterpreterCore {
         if source_bytes > limit {
             return Err(InterpreterError::ModuleParseFailed {
                 specifier: resolved.to_string(),
-                error: "module exceeds the configured parser source-byte budget".to_string(),
+                error: format!(
+                    "module exceeds the configured parser source-byte budget of {limit} bytes"
+                ),
             });
         }
         self.check_temporary_memory_budget(source_bytes)?;

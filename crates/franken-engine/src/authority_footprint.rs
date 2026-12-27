@@ -839,6 +839,7 @@ pub fn analyze_entry_authority_footprint(
     source_label: &str,
     parse_goal: ParseGoal,
     commonjs_entry: bool,
+    parser_options: &ParserOptions,
 ) -> AuthorityFootprintReport {
     analyze_source(
         source,
@@ -846,6 +847,7 @@ pub fn analyze_entry_authority_footprint(
         parse_goal,
         commonjs_entry,
         react_language_for_source_label(source_label),
+        parser_options,
     )
 }
 
@@ -859,7 +861,14 @@ pub fn analyze_authority_footprint_with_react_language(
     parse_goal: ParseGoal,
     react_language: Option<ReactInputLanguage>,
 ) -> AuthorityFootprintReport {
-    analyze_source(source, source_label, parse_goal, true, react_language)
+    analyze_source(
+        source,
+        source_label,
+        parse_goal,
+        true,
+        react_language,
+        &ParserOptions::for_programs(),
+    )
 }
 
 fn analyze_source(
@@ -868,6 +877,7 @@ fn analyze_source(
     parse_goal: ParseGoal,
     commonjs: bool,
     react_language: Option<ReactInputLanguage>,
+    parser_options: &ParserOptions,
 ) -> AuthorityFootprintReport {
     let source_sha256 = hex::encode(Sha256::digest(source.as_bytes()));
     let base = |analyzable: bool| AuthorityFootprintReport {
@@ -958,11 +968,8 @@ fn analyze_source(
     };
 
     let parser = CanonicalEs2020Parser;
-    let (parse_result, _event_ir) = parser.parse_with_event_ir(
-        prepared_source.as_str(),
-        parse_goal,
-        &ParserOptions::for_programs(),
-    );
+    let (parse_result, _event_ir) =
+        parser.parse_with_event_ir(prepared_source.as_str(), parse_goal, parser_options);
     let mut syntax_tree = match parse_result {
         Ok(tree) => tree,
         Err(error) => return fail_closed(format!("parse failed: {error}")),
@@ -1736,7 +1743,13 @@ mod tests {
     }
 
     fn analyze_entry(source: &str, goal: ParseGoal) -> AuthorityFootprintReport {
-        analyze_entry_authority_footprint(source, "entry.js", goal, goal == ParseGoal::Script)
+        analyze_entry_authority_footprint(
+            source,
+            "entry.js",
+            goal,
+            goal == ParseGoal::Script,
+            &ParserOptions::for_programs(),
+        )
     }
 
     #[test]

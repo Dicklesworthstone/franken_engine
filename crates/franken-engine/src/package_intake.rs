@@ -1057,7 +1057,13 @@ pub fn onboard_package(
         let (Some(source), Some(&(goal, commonjs))) = (sources.get(rel), goals.get(rel)) else {
             continue;
         };
-        let analysis = analyze_entry_authority_footprint(source, rel, goal, commonjs);
+        let analysis = analyze_entry_authority_footprint(
+            source,
+            rel,
+            goal,
+            commonjs,
+            &ParserOptions::for_programs(),
+        );
         let syntax = extracted
             .get(rel)
             .map(|m| m.syntax)

@@ -587,7 +587,11 @@ fn node_builtins_share_one_target_across_execution_and_replay() {
             let encoded = serde_json::to_value(&parsed).unwrap();
             assert_eq!(
                 encoded,
-                serde_json::json!({"node_builtins": name, "max_heap_objects": 1234})
+                serde_json::json!({
+                    "node_builtins": name,
+                    "max_heap_objects": 1234,
+                    "names_checked_at_use": true,
+                })
             );
             let replayed = serde_json::from_value(encoded).unwrap();
             assert_eq!(parsed, replayed);
@@ -3480,6 +3484,7 @@ fn native_witness_observation_fixture() -> (WitnessApprovalFixture, WitnessArgs)
             input: input.clone(),
             parse_goal: ParseGoal::Script,
             commonjs_entry: false,
+            parser_options: ParserOptions::for_programs(),
             format: CheckOutputFormat::Json,
             policy: CheckPolicySelection::Default,
             out: None,

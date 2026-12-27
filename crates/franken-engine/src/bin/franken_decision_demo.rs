@@ -2,8 +2,8 @@
 
 use std::collections::BTreeMap;
 
-use frankenengine_engine::bayesian_posterior::Posterior;
 use frankenengine_engine::capability::RuntimeCapability;
+use frankenengine_engine::containment_executor::SandboxPolicy;
 use frankenengine_engine::evidence_ledger::RuntimeEvidenceAuthority;
 use frankenengine_engine::execution_orchestrator::{
     ExecutionOrchestrator, ExtensionPackage, OrchestratorConfig,
@@ -19,7 +19,11 @@ use serde_json::json;
 
 const EXTENSION_ID: &str = "demo:fishy";
 const REPLAY_SEED: u64 = 0xDEC1_5105;
-const SOURCE: &str = "let total = 0; for (let i = 0; i < 64; i++) { total += i; } total;";
+/// Some work, then a host call.
+const SOURCE: &str =
+    "let total = 0; for (let i = 0; i < 64; i++) { total += i; } console.log(total); total;";
+/// How likely the operator holds this publisher to be harmless.
+const BENIGN_PRIOR_MILLIONTHS: i64 = 399_800;
 
 fn decision_name(action: ContainmentAction) -> &'static str {
     match action {
@@ -36,6 +40,7 @@ fn build_demo_package() -> ExtensionPackage {
     let broad_caps: Vec<String> = RuntimeCapability::ALL
         .iter()
         .take(11)
+        .chain([&RuntimeCapability::Console])
         .map(ToString::to_string)
         .collect();
     ExtensionPackage {
@@ -52,9 +57,7 @@ fn build_demo_package() -> ExtensionPackage {
 fn run_live_signed_decision_demo() -> Result<serde_json::Value, String> {
     let package = build_demo_package();
 
-    // Measure the real JS loop's exact instruction footprint first, then execute
-    // under a tight budget (>70% utilization) so the live Bayesian guardplane
-    // observes a genuine behavioral resource anomaly on the 11-capability package.
+    // The control: the same program from a publisher that nobody distrusts.
     let baseline_config = OrchestratorConfig::default();
     let baseline_authority = RuntimeEvidenceAuthority::generate_runtime_owned(
         "franken-decision-demo.baseline",
@@ -63,7 +66,7 @@ fn run_live_signed_decision_demo() -> Result<serde_json::Value, String> {
         None,
     )
     .map_err(|err| format!("failed to initialize baseline runtime evidence authority: {err}"))?;
-    let measured = ExecutionOrchestrator::try_new_with_runtime_config_and_authority(
+    let trusted = ExecutionOrchestrator::try_new_with_runtime_config_and_authority(
         baseline_config,
         RuntimeConfig::default(),
         AmbientAuthorityGrant::DenyAll,
@@ -71,14 +74,28 @@ fn run_live_signed_decision_demo() -> Result<serde_json::Value, String> {
     )
     .map_err(|err| format!("failed to construct baseline orchestrator: {err}"))?
     .execute(&package)
-    .map_err(|err| format!("failed to measure demo JS execution: {err}"))?;
+    .map_err(|err| format!("failed to run the control: {err}"))?;
+    if trusted.containment_action != ContainmentAction::Allow {
+        return Err("expected the control run to be allowed".to_string());
+    }
 
-    let tight_budget = measured.instructions_executed.saturating_add(1);
+    // At this prior the live guardplane sandboxes the first host call. The
+    // sandbox policy does not hold `console`, so the call is refused, and the
+    // refusal is what the posterior learns from.
     let mut runtime_config = RuntimeConfig::default();
-    runtime_config.execution.deterministic_budget = tight_budget;
-    runtime_config.execution.throughput_budget = tight_budget;
+    runtime_config.guardplane.priors.benign_millionths = BENIGN_PRIOR_MILLIONTHS;
+    runtime_config.guardplane.priors.anomalous_millionths = 600_000;
+    runtime_config.guardplane.priors.malicious_millionths = 100;
+    runtime_config.guardplane.priors.unknown_millionths = 100;
 
-    let run_config = OrchestratorConfig::default();
+    let run_config = OrchestratorConfig {
+        sandbox_policy: SandboxPolicy {
+            allowed_capabilities: vec!["heap_allocate".into(), "builtin".into()],
+            max_memory_bytes: 32 * 1024 * 1024,
+            ..SandboxPolicy::default()
+        },
+        ..OrchestratorConfig::default()
+    };
     let run_authority = RuntimeEvidenceAuthority::generate_runtime_owned(
         "franken-decision-demo.run",
         run_config.epoch,
@@ -92,7 +109,7 @@ fn run_live_signed_decision_demo() -> Result<serde_json::Value, String> {
         AmbientAuthorityGrant::DenyAll,
         run_authority,
     )
-    .map_err(|err| format!("failed to construct tight-budget orchestrator: {err}"))?;
+    .map_err(|err| format!("failed to construct sandboxing orchestrator: {err}"))?;
 
     let result = orchestrator
         .execute(&package)
@@ -102,12 +119,9 @@ fn run_live_signed_decision_demo() -> Result<serde_json::Value, String> {
         return Err("expected live JS execution to execute >0 instructions".to_string());
     }
     if result.containment_action == ContainmentAction::Allow {
-        return Err(
-            "expected broad-capability resource-anomaly JS run to escalate past Allow".to_string(),
-        );
+        return Err("expected the run with a refused host call to escalate past Allow".to_string());
     }
 
-    let prior = Posterior::default_prior();
     let posterior_after_millionths =
         (1_000_000i64 - result.posterior.p_benign).clamp(0, 1_000_000) as u32;
     let decision = decision_name(result.containment_action);
@@ -117,20 +131,25 @@ fn run_live_signed_decision_demo() -> Result<serde_json::Value, String> {
         .unwrap_or("unknown")
         .to_string();
     let rationale = format!(
-        "Executed real JS ({} instructions, value={}) under tight budget ({}) on 11-capability package; benign posterior dropped from {} to {} millionths and triggered {}.",
+        "The sandbox policy refused a host call after {} instructions. That lowered the benign posterior from {} to {} millionths and triggered {}. Without the distrust in its publisher the same program ran to its end, printed, and returned {}.",
         result.instructions_executed,
-        result.execution_value,
-        tight_budget,
-        prior.p_benign,
+        BENIGN_PRIOR_MILLIONTHS,
         result.posterior.p_benign,
-        decision
+        decision,
+        trusted.execution_value,
     );
 
+    let trusted_run = json!({
+        "decision": decision_name(trusted.containment_action),
+        "execution_value": trusted.execution_value,
+        "instructions_executed": trusted.instructions_executed,
+    });
     let signed_payload = json!({
         "extension_id": EXTENSION_ID,
         "source_sha256": source_sha256,
         "instructions_executed": result.instructions_executed,
         "execution_value": result.execution_value,
+        "trusted_run": trusted_run,
         "decision": decision,
         "rationale": rationale,
         "posterior_after_millionths": posterior_after_millionths,
@@ -160,6 +179,7 @@ fn run_live_signed_decision_demo() -> Result<serde_json::Value, String> {
         "source_sha256": source_sha256,
         "instructions_executed": result.instructions_executed,
         "execution_value": result.execution_value,
+        "trusted_run": trusted_run,
         "guardplane_hook_scope": guardplane_hook_scope,
         "evidence_entry_count": result.evidence_entries.len(),
         "posterior_after_millionths": posterior_after_millionths,
@@ -257,7 +277,9 @@ mod tests {
         verify_emitted_receipt(&second).expect("second receipt Ed25519 signature must verify");
 
         assert!(first["instructions_executed"].as_u64().unwrap_or(0) > 0);
-        assert_eq!(first["execution_value"].as_str(), Some("2016"));
+        assert_eq!(first["trusted_run"]["execution_value"], "2016");
+        assert_eq!(first["trusted_run"]["decision"], "allow");
+        assert_eq!(first["execution_value"].as_str(), Some("undefined"));
         assert_ne!(first["decision"].as_str(), Some("allow"));
         assert_eq!(first["signing_algorithm"].as_str(), Some("Ed25519"));
         assert_eq!(first["signature_verified"].as_bool(), Some(true));

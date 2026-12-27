@@ -18,7 +18,8 @@ Use [`verify.sh`](./verify.sh) to run the demo and assert the receipt contract w
 
 ## Field Guide
 
-- `decision`: the live guardplane containment verdict chosen by `ExecutionOrchestrator` after executing real JS (`source_executed`, `instructions_executed > 0`) under a tight instruction budget on an 11-capability package.
+- `decision`: the live guardplane containment verdict chosen by `ExecutionOrchestrator` for a real program (`source_executed`) whose publisher the operator distrusts. The guard sandboxes its host call, and the sandbox policy refuses it.
+- `trusted_run`: the control. The same program without that distrust is allowed and runs to its end.
 - `rationale`: human-readable explanation of the executed instruction footprint, posterior shift, and containment verdict.
 - `posterior_after_millionths`: the posterior non-benign risk mass (`1_000_000 - p_benign`) after live execution, encoded on a `0..=1_000_000` scale.
 - `replay_seed`: deterministic seed anchor for replay correlation.

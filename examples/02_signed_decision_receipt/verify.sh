@@ -121,22 +121,24 @@ duration_ms=$((end_ms - start_ms))
 validation_exit=0
 if [[ "${cargo_exit}" -eq 0 ]]; then
   set +e
-  # The demo parses and executes real JS through ExecutionOrchestrator under a
-  # tight instruction budget on an 11-capability package, shifts the Bayesian
-  # posterior, escalates past Allow, and signs the receipt with a fresh
-  # OS-entropy Ed25519 keypair (verified cryptographically before emission).
+  # The demo parses and executes real JS through ExecutionOrchestrator for a
+  # publisher whom the operator's prior distrusts. The decision goes past Allow,
+  # and the demo signs the receipt with a fresh OS-entropy Ed25519 keypair
+  # (verified cryptographically before emission).
   jq -e '
   . as $receipt
   | ($receipt.decision | IN("challenge", "sandbox", "suspend", "terminate", "quarantine"))
   and ($receipt.instructions_executed | type == "number" and . > 0)
-  and ($receipt.execution_value == "2016")
+  and ($receipt.execution_value == "undefined")
+  and ($receipt.trusted_run.decision == "allow")
+  and ($receipt.trusted_run.execution_value == "2016")
   and ($receipt.signing_algorithm == "Ed25519")
   and ($receipt.signature_verified == true)
   and ($receipt.ed25519_signature_hex | test("^[0-9a-f]{128}$"))
   and ($receipt.verification_key_hex | test("^[0-9a-f]{64}$"))
   and ($receipt.signature_hex | test("^[0-9a-f]{64}$"))
   and ($receipt.evidence_entry_count | type == "number" and . >= 1)
-  and ($receipt.posterior_after_millionths | type == "number" and . > 150000 and . <= 1000000)
+  and ($receipt.posterior_after_millionths | type == "number" and . > 600200 and . <= 1000000)
   ' "${receipt_path}" >/dev/null
   validation_exit=$?
   set -e

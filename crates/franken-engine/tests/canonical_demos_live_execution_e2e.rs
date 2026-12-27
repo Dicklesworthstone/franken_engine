@@ -83,11 +83,14 @@ fn decision_demo_executes_real_js_with_fresh_ed25519_signing_and_tamper_rejectio
         first["instructions_executed"].as_u64().unwrap_or(0) > 0,
         "demo must execute real JS instructions"
     );
-    assert_eq!(first["execution_value"].as_str(), Some("2016"));
+    assert_eq!(first["trusted_run"]["execution_value"], "2016");
+    assert_eq!(first["trusted_run"]["decision"], "allow");
+    // The refused host call ended the other run before it had a value.
+    assert_eq!(first["execution_value"].as_str(), Some("undefined"));
     assert_ne!(
         first["decision"].as_str(),
         Some("allow"),
-        "tight-budget 11-cap run must escalate past allow"
+        "a run with a refused host call must escalate past allow"
     );
     assert!(first["evidence_entry_count"].as_u64().unwrap_or(0) >= 1);
     assert_eq!(first["signing_algorithm"].as_str(), Some("Ed25519"));

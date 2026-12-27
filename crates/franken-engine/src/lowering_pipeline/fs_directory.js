@@ -338,6 +338,8 @@
   // Ordering follows host directory observations and is not an oracle claim.
   const splitString = String.prototype.split;
   const sliceString = String.prototype.slice;
+  const startsWith = String.prototype.startsWith;
+  const endsWith = String.prototype.endsWith;
   const MAX_GLOB_PATTERNS = 128;
   const MAX_GLOB_PATTERN_UNITS = 65536;
   const MAX_GLOB_WORK = 8000000;
@@ -354,7 +356,8 @@
   function expandGlob(pattern, output, budget, depth) {
     if (depth > 16 || output.length >= MAX_GLOB_PATTERNS) throw globLimit();
     chargeGlob(budget, pattern.length + 1);
-    for (let start = 0; start < pattern.length; start++) {
+    const first = apply(indexOf, pattern, ['{']) === -1 ? pattern.length : 0;
+    for (let start = first; start < pattern.length; start++) {
       // Braces inside a character class are literal characters, not a list.
       if (pattern[start] === '[') {
         const closing = apply(indexOf, pattern, [']', start + 1]);
@@ -386,7 +389,9 @@
       }
       return;
     }
-    budget.patternUnits += pattern.length;
+    // A group takes a state for each character and one behind it. Counting
+    // both here refuses too large a list before any of it is compiled.
+    budget.patternUnits += apply(indexOf, pattern, ['(']) === -1 ? pattern.length : 2 * pattern.length;
     if (budget.patternUnits > MAX_GLOB_PATTERN_UNITS) throw globLimit();
     output[output.length] = pattern;
   }
@@ -396,6 +401,7 @@
   // against the SAME per-query budget as ordinary glob matching.
   function globList() { const list = create(null); list.length = 0; return list; }
   function extglobStart(value) {
+    if (apply(indexOf, value, ['(']) === -1) return false;
     for (let i = 0; i + 1 < value.length; i++) {
       if (value[i] === '[') {
         let end = i + 1;
@@ -410,62 +416,65 @@
     return false;
   }
   function compileExtglob(value, budget) {
+    const choices = singleGroup(value, budget);
+    if (choices !== undefined) return { globstar: false, tokens: undefined,
+      literal: undefined, runs: undefined, choices: choices, machine: undefined };
     const states = globList();
     let offset = 0;
-    function node(token) {
-      if (budget.extglobStates >= MAX_GLOB_PATTERN_UNITS) throw globLimit();
-      budget.extglobStates++;
-      chargeGlob(budget, 1);
+    function countStates(amount) {
+      if (amount > MAX_GLOB_PATTERN_UNITS - budget.extglobStates) throw globLimit();
+      budget.extglobStates += amount;
+      chargeGlob(budget, amount);
+    }
+    // A state without a token only leads on through its edges. The last state
+    // of a sequence is such a one until the next token takes its place.
+    function node() {
+      countStates(1);
       const id = states.length++;
-      states[id] = { token: token, target: undefined, edges: globList(), guard: false };
+      states[id] = { token: undefined, target: undefined, edges: undefined, guard: false };
       return id;
     }
     function edge(from, to) {
       chargeGlob(budget, 1);
-      const edges = states[from].edges; edges[edges.length++] = to;
+      const state = states[from];
+      if (state.edges === undefined) state.edges = globList();
+      state.edges[state.edges.length++] = to;
     }
-    function empty() {
-      const id = node(undefined);
-      return { start: id, end: id, nullable: true, explicitEmpty: true, repeats: undefined };
-    }
-    function append(left, right) {
+    function continued(left) {
       // With a suffix, a nullable first repetition can finish before the
       // wildcard alternative consumes the first character. Resolve this at
       // compile time, including when the suffix is outside a nested group.
-      if (left.repeats !== undefined) for (let i = 0; i < left.repeats.length; i++) {
+      if (left.repeats === undefined) return;
+      for (let i = 0; i < left.repeats.length; i++) {
         const range = left.repeats[i];
         chargeGlob(budget, range.end - range.start);
         for (let j = range.start; j < range.end; j++) states[j].guard = false;
       }
-      left.repeats = right.repeats;
-      left.nullable = left.nullable && right.nullable;
-      left.explicitEmpty = left.explicitEmpty && right.explicitEmpty;
-      edge(left.end, right.start); left.end = right.end;
+      left.repeats = undefined;
     }
-    function fragment(text, atStart) {
-      const result = empty();
-      if (text.length === 0) return result;
+    function appendText(left, text, atStart) {
+      continued(left);
       // Even a bare star cannot begin at a leading dot.
-      result.nullable = false; result.explicitEmpty = false;
-      const tokens = globSegment(text, budget, true).tokens;
+      left.nullable = false; left.explicitEmpty = false;
+      const tokens = isPlain(text) ? text : segmentTokens(text).tokens;
       const first = tokens[0];
-      states[result.start].guard = atStart && !(first &&
-        ((first.kind === 'literal' && first.value === '.') ||
-          (first.kind === 'class' && !first.negate && classMatches(first, '.'))));
+      if (atStart) states[left.end].guard = !beginsWithDot(first);
+      // A token counts for its own state and for the one behind it.
+      countStates(tokens.length);
       for (let i = 0; i < tokens.length; i++) {
-        const token = tokens[i];
-        const start = node(token.kind === '*' ? { kind: '?' } : token);
-        const end = node(undefined);
-        states[start].target = token.kind === '*' ? start : end;
+        const token = tokens[i], many = isStar(token);
+        const start = left.end, end = node();
+        states[start].token = token;
+        states[start].target = many ? start : end;
         // A trailing wildcard can consume zero units after an alternative.
-        if (token.kind === '*') edge(start, end);
-        edge(result.end, start);
-        result.end = end;
+        if (many) edge(start, end);
+        left.end = end;
       }
-      return result;
     }
     function sequence(atStart, nested, depth) {
-      const result = empty();
+      const first = node();
+      const result = { start: first, end: first, nullable: true, explicitEmpty: true,
+        repeats: undefined };
       let beginning = offset;
       while (offset < value.length) {
         const c = value[offset];
@@ -484,13 +493,14 @@
             throw globUnsupported();
           }
           if (offset !== beginning) {
-            append(result, fragment(slice(value, beginning, offset), atStart)); atStart = false;
+            appendText(result, slice(value, beginning, offset), atStart); atStart = false;
           }
           offset += 2;
           // Empty/bare-parenthesized and negative extglobs retain explicit
           // refusal; they are not guessed as literal or negated patterns.
           if (value[offset] === ')') throw globUnsupported();
-          const start = node(undefined), end = node(undefined);
+          continued(result);
+          const start = result.end, end = node();
           let nullable = false, explicitEmpty = false, repeats;
           for (;;) {
             const part = sequence(atStart, true, depth + 1);
@@ -509,61 +519,125 @@
           if (atStart && ((c === '+' && nullable) || (c === '*' && explicitEmpty))) {
             // The outer repetition covers any nested deferred guards.
             repeats = globList();
-            repeats[repeats.length++] = { start: start, end: states.length };
+            repeats[repeats.length++] = { start: end, end: states.length };
           }
           if (c === '?' || c === '*') { edge(start, end); nullable = true; }
-          append(result, { start: start, end: end, nullable: nullable,
-            explicitEmpty: explicitEmpty, repeats: repeats });
+          result.end = end;
+          result.nullable = result.nullable && nullable;
+          result.explicitEmpty = result.explicitEmpty && explicitEmpty;
+          result.repeats = repeats;
           atStart = false; beginning = offset;
           continue;
         }
         if (nested && c === '(') throw globUnsupported();
         offset++;
       }
-      if (offset !== beginning) append(result, fragment(slice(value, beginning, offset), atStart));
+      if (offset !== beginning) appendText(result, slice(value, beginning, offset), atStart);
       return result;
     }
     const compiled = sequence(true, false, 0);
-    return { globstar: false, tokens: undefined, literal: undefined,
-      machine: { states: states, start: compiled.start, end: compiled.end } };
+    return { globstar: false, tokens: undefined, literal: undefined, runs: undefined,
+      choices: undefined, machine: { states: states, start: compiled.start, end: compiled.end } };
+  }
+  // `*.@(js|ts)` is `*.js` or `*.ts`. One group that is taken exactly once,
+  // without another group in or beside it, adds one segment per alternative.
+  // Anything else, and anything that is refused, is left to the machine.
+  function singleGroup(value, budget) {
+    const start = apply(indexOf, value, ['@(']);
+    const end = apply(indexOf, value, [')']);
+    if (start === -1 || end <= start + 2 || end !== apply(lastIndexOf, value, [')']) ||
+        apply(indexOf, value, ['(']) !== start + 1 ||
+        apply(lastIndexOf, value, ['(']) !== start + 1 ||
+        apply(indexOf, value, ['[']) !== -1) return undefined;
+    const before = slice(value, 0, start), after = slice(value, end + 1);
+    const alternatives = apply(splitString, slice(value, start + 2, end), ['|']);
+    // What follows an empty first alternative may begin with a dot.
+    if (before === '') for (let i = 0; i < alternatives.length; i++) {
+      if (alternatives[i] === '') return undefined;
+    }
+    const choices = [];
+    for (let i = 0; i < alternatives.length; i++) {
+      // As many units as the states of a machine for the same text.
+      const units = 2 * (before.length + alternatives[i].length + after.length);
+      if (units > MAX_GLOB_PATTERN_UNITS - budget.extglobStates) throw globLimit();
+      budget.extglobStates += units;
+      chargeGlob(budget, units);
+      choices[i] = globSegment(before + alternatives[i] + after, budget, true);
+    }
+    return choices;
   }
   function extglobMatches(machine, name, budget) {
     const states = machine.states;
-    function add(active, seen, id, position) {
-      // Repeating a nullable group consumes no input. A leading dot still
-      // needs an explicit match, and each state is visited once per position.
-      if (seen[id]) return;
-      seen[id] = true;
-      if (position === 0 && name[0] === '.' && states[id].guard) return;
-      active[active.length++] = id;
-    }
-    function closure(active, seen, position) {
-      for (let i = 0; i < active.length; i++) {
+    const hidden = name[0] === '.';
+    if (hidden && states[machine.start].guard) return false;
+    // Repeating a nullable group consumes no input: every state is visited
+    // once per position. `seen` holds the position after the last visit.
+    const seen = create(null);
+    let active = globList(), count = 1, work = 0;
+    active[0] = machine.start; seen[machine.start] = 1;
+    for (let at = 0; ; at++) {
+      const now = at + 1;
+      for (let i = 0; i < count; i++) {
         const edges = states[active[i]].edges;
-        chargeGlob(budget, edges.length + 1);
-        for (let j = 0; j < edges.length; j++) add(active, seen, edges[j], position);
-      }
-    }
-    let active = globList(), seen = create(null);
-    add(active, seen, machine.start, 0); closure(active, seen, 0);
-    for (let at = 0; at < name.length; at++) {
-      const next = globList(), visited = create(null), c = name[at];
-      for (let i = 0; i < active.length; i++) {
-        const state = states[active[i]], token = state.token;
-        chargeGlob(budget, token !== undefined && token.kind === 'class' ? token.ranges.length + 1 : 1);
-        if (token !== undefined && (token.kind === '?' ||
-            (token.kind === 'literal' ? c === token.value : classMatches(token, c)))) {
-          add(next, visited, state.target, at + 1);
+        if (edges === undefined) continue;
+        const length = edges.length;
+        work += length;
+        for (let j = 0; j < length; j++) {
+          const id = edges[j];
+          if (seen[id] === now) continue;
+          seen[id] = now;
+          // A leading dot still needs an explicit match.
+          if (at !== 0 || !hidden || !states[id].guard) active[count++] = id;
         }
       }
-      if (next.length === 0) return false;
-      closure(next, visited, at + 1); active = next; seen = visited;
+      chargeGlob(budget, work + 2 * count); work = 0;
+      if (at === name.length) return seen[machine.end] === now;
+      const c = name[at], next = globList();
+      let found = 0;
+      for (let i = 0; i < count; i++) {
+        const state = states[active[i]], token = state.token;
+        if (token === undefined) continue;
+        if (token !== c) {
+          if (typeof token === 'string') continue;
+          if (token.kind === 'class') {
+            work += token.ranges.length;
+            if (!classMatches(token, c)) continue;
+          }
+        }
+        const id = state.target;
+        if (seen[id] === now + 1) continue;
+        seen[id] = now + 1; next[found++] = id;
+      }
+      if (found === 0) return false;
+      active = next; count = found;
     }
-    return !!seen[machine.end];
+  }
+  // Without these no character of a segment has a meaning of its own.
+  function isPlain(value) {
+    return apply(indexOf, value, ['*']) === -1 && apply(indexOf, value, ['?']) === -1 &&
+      apply(indexOf, value, ['[']) === -1 && apply(indexOf, value, ['(']) === -1;
   }
   function globSegment(value, budget, fragment) {
     if (!fragment && value === '**') return { globstar: true };
     if (!fragment && extglobStart(value)) return compileExtglob(value, budget);
+    // Keep an own undefined slot on wildcard segments so guest prototype
+    // properties cannot turn a wildcard into a literal. Validate the entire
+    // segment before specializing; unsupported extglobs still refuse.
+    const plain = isPlain(value);
+    const parsed = plain ? undefined : segmentTokens(value);
+    const literal = plain || parsed.literal;
+    return { globstar: false, tokens: plain ? undefined : parsed.tokens,
+      literal: literal ? value : undefined, runs: literal ? undefined : literalRuns(parsed.tokens),
+      choices: undefined, machine: undefined };
+  }
+  // A character that stands for itself is its own token. Only the others have
+  // a `kind`: on a text that name would be looked up on String.prototype.
+  function isStar(token) { return typeof token !== 'string' && token.kind === '*'; }
+  function beginsWithDot(token) {
+    return token === '.' || (typeof token !== 'string' && token.kind === 'class' &&
+      !token.negate && classMatches(token, '.'));
+  }
+  function segmentTokens(value) {
     const tokens = [];
     let literal = true;
     for (let i = 0; i < value.length; i++) {
@@ -571,7 +645,7 @@
       if (c === '*' || c === '?') {
         literal = false;
         if (value[i + 1] === '(') throw globUnsupported();
-        if (c !== '*' || tokens.length === 0 || tokens[tokens.length - 1].kind !== '*') {
+        if (c !== '*' || tokens.length === 0 || !isStar(tokens[tokens.length - 1])) {
           tokens[tokens.length] = { kind: c };
         }
       } else if ((c === '@' || c === '+' || c === '!') && value[i + 1] === '(') {
@@ -583,7 +657,7 @@
         const first = end;
         if (value[end] === ']') end++;
         while (end < value.length && value[end] !== ']') end++;
-        if (end === value.length) { tokens[tokens.length] = { kind: 'literal', value: c }; continue; }
+        if (end === value.length) { tokens[tokens.length] = c; continue; }
         literal = false;
         const ranges = [];
         for (let j = first; j < end; j++) {
@@ -596,12 +670,35 @@
         }
         tokens[tokens.length] = { kind: 'class', ranges: ranges, negate: negate };
         i = end;
-      } else tokens[tokens.length] = { kind: 'literal', value: c };
+      } else tokens[tokens.length] = c;
     }
-    // Keep an own undefined slot on wildcard segments so guest prototype
-    // properties cannot turn a wildcard into a literal. Validate the entire
-    // segment above before specializing; unsupported extglobs still refuse.
-    return { globstar: false, tokens: tokens, literal: literal ? value : undefined, machine: undefined };
+    return { tokens: tokens, literal: literal };
+  }
+  // The texts before, between and after the stars, if there is nothing else.
+  function literalRuns(tokens) {
+    const runs = [''];
+    for (let i = 0; i < tokens.length; i++) {
+      const token = tokens[i];
+      if (typeof token === 'string') runs[runs.length - 1] += token;
+      else if (token.kind === '*') runs[runs.length] = '';
+      else return undefined;
+    }
+    return runs;
+  }
+  function runsMatch(runs, name) {
+    const last = runs.length - 1;
+    const end = name.length - runs[last].length;
+    let from = runs[0].length;
+    if (from > end || !apply(startsWith, name, [runs[0]]) ||
+        !apply(endsWith, name, [runs[last]])) return false;
+    // The first place for each text leaves the most room for the others.
+    for (let i = 1; i < last; i++) {
+      from = apply(indexOf, name, [runs[i], from]);
+      if (from === -1) return false;
+      from += runs[i].length;
+      if (from > end) return false;
+    }
+    return true;
   }
   function classMatches(token, c) {
     let found = false;
@@ -613,6 +710,12 @@
   }
   function segmentMatches(segment, name, budget) {
     if (segment.machine !== undefined) return extglobMatches(segment.machine, name, budget);
+    if (segment.choices !== undefined) {
+      for (let i = 0; i < segment.choices.length; i++) {
+        if (segmentMatches(segment.choices[i], name, budget)) return true;
+      }
+      return false;
+    }
     if (segment.literal !== undefined) {
       // Workspace manifests and static directory prefixes need no DP rows.
       // Equality preserves exact UTF-16 and dot-name semantics. Charge a
@@ -622,22 +725,27 @@
     }
     const tokens = segment.tokens;
     const first = tokens[0];
-    if (name[0] === '.' && !(first && ((first.kind === 'literal' && first.value === '.') ||
-        (first.kind === 'class' && !first.negate && classMatches(first, '.'))))) return false;
+    if (name[0] === '.' && !beginsWithDot(first)) return false;
+    if (segment.runs !== undefined) {
+      // The bound of the table below, so that the limit admits the same.
+      chargeGlob(budget, (name.length + 1) * tokens.length);
+      return runsMatch(segment.runs, name);
+    }
     // Two bounded rows: worst-case work is pattern length times name length,
     // not exponential in adjacent stars. UTF-16 units match the Node 22 band.
     let before = create(null);
     before[0] = true;
     for (let i = 0; i < tokens.length; i++) {
       const token = tokens[i];
-      chargeGlob(budget, (name.length + 1) * (token.kind === 'class' ? token.ranges.length + 1 : 1));
+      const kind = typeof token === 'string' ? undefined : token.kind;
+      chargeGlob(budget, (name.length + 1) * (kind === 'class' ? token.ranges.length + 1 : 1));
       const after = create(null);
-      after[0] = token.kind === '*' && !!before[0];
+      after[0] = kind === '*' && !!before[0];
       for (let j = 1; j <= name.length; j++) {
         const c = name[j - 1];
-        after[j] = token.kind === '*' ? !!(before[j] || after[j - 1]) :
-          !!before[j - 1] && (token.kind === '?' ||
-            (token.kind === 'literal' ? c === token.value : classMatches(token, c)));
+        after[j] = kind === '*' ? !!(before[j] || after[j - 1]) :
+          !!before[j - 1] && (kind === '?' ||
+            (kind === undefined ? c === token : classMatches(token, c)));
       }
       before = after;
     }

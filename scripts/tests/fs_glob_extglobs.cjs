@@ -155,6 +155,20 @@ test('seeded positive extglob programs agree with Node on generated filenames', 
   }
 });
 
+test('a name that the program puts on String.prototype does not turn a character into a wildcard', options, () => {
+  const names = ['axb', 'a.b', 'ab', '.ab'];
+  const api = flatApi(names);
+  const patterns = ['a?b', 'a.*', 'x*', '+(a|x)b', '@(a|x)b', '*(.)ab'];
+  const expected = patterns.map(p => names.filter(n => path.matchesGlob(n, p)).sort());
+  for (const kind of ['*', '?', 'class']) {
+    Object.defineProperty(String.prototype, 'kind', { value: kind, configurable: true });
+    Object.defineProperty(String.prototype, 'ranges', { value: [{ lower: ' ', upper: '~' }], configurable: true });
+    try {
+      assert.deepEqual(patterns.map(p => api.globSync(p).sort()), expected, kind);
+    } finally { delete String.prototype.kind; delete String.prototype.ranges; }
+  }
+});
+
 test('repeated ambiguous groups exhaust the existing work budget without partial callback success', options, async () => {
   const names = Array.from({length:200}, (_, i) => 'a'.repeat(1000) + i);
   const api = flatApi(names);

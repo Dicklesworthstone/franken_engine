@@ -1193,17 +1193,94 @@ impl InterpreterCore {
         Ok(true)
     }
 
-    /// Called only after a taken compact comparison/branch pair. A complete
-    /// trip may keep the same PC frame and register labels. Prove that for
-    /// every write, including the condition, before batching any values.
+    /// Simulate one trip in program order. A register reused for both a
+    /// private intermediate and the public comparison need only regain its
+    /// original label at the backedge. No observer can see a partial trip.
+    /// Return the number of scalar Tier I specializations per complete trip.
+    fn loop_label_specializations(
+        &self,
+        ops: &[super::compact_fast_paths::FastOp],
+        len: usize,
+        context: &Label,
+    ) -> Option<u64> {
+        use super::compact_fast_paths::FastOpcode as Op;
+
+        let (jump, steps) = ops.split_last()?;
+        let original = |reg: u16| {
+            let index = usize::from(reg);
+            if index >= len {
+                return None;
+            }
+            self.register_labels
+                .get(self.register_base + index)
+                .filter(|label| Self::static_register_label(label))
+        };
+        // The scalar branch already ran. A public edge must stay public,
+        // and a labeled edge must reproduce its established PC frame.
+        if original(jump.lhs)? != context {
+            return None;
+        }
+        let mut writes = [(0u16, &Label::Public); 10];
+        let mut used = 0;
+        let mut specialized = 1; // The branch itself.
+        for op in steps {
+            let read = |reg| {
+                writes[..used]
+                    .iter()
+                    .find(|(dst, _)| *dst == reg)
+                    .map(|&(_, label)| label)
+                    .or_else(|| original(reg))
+            };
+            let left = read(op.lhs)?;
+            let result = match op.opcode {
+                Op::Inc | Op::Dec => left,
+                Op::Add
+                | Op::Sub
+                | Op::Mul
+                | Op::Div
+                | Op::Mod
+                | Op::BitAnd
+                | Op::BitOr
+                | Op::BitXor
+                | Op::Shl
+                | Op::Shr
+                | Op::Ushr
+                | Op::Lt
+                | Op::Lte
+                | Op::Gt
+                | Op::Gte => left.max(read(op.rhs)?),
+                _ => return None,
+            };
+            let destination = original(op.dst)?;
+            // Retain the uniform-context proof for non-public control.
+            if *context != Label::Public && (result > context || destination != context) {
+                return None;
+            }
+            let label = result.max(context);
+            specialized += u64::from(*label == Label::Public);
+            if let Some(slot) = writes[..used].iter_mut().find(|(reg, _)| *reg == op.dst) {
+                slot.1 = label;
+            } else {
+                *writes.get_mut(used)? = (op.dst, label);
+                used += 1;
+            }
+        }
+        for &(reg, label) in &writes[..used] {
+            if original(reg)? != label {
+                return None;
+            }
+        }
+        Some(specialized)
+    }
+
+    /// Called immediately after a taken compact conditional branch. Only
+    /// advance across whole trips that preserve the PC and register labels.
     pub(super) fn advance_labeled_loop(
         &mut self,
         program: &CompactTier1Program,
         backedge: usize,
         guard: &mut Option<CheckpointGuard>,
     ) {
-        use super::compact_fast_paths::FastOpcode as Op;
-
         let body = self.ip;
         let Some(ops) = program.fast_ops_slice().get(body..=backedge) else {
             return;
@@ -1228,18 +1305,19 @@ impl InterpreterCore {
         {
             return;
         }
-        let Some(frame) = self.pc_label_stack.last() else {
-            return;
+        let context = match self.pc_label_stack.last() {
+            None if self.active_execution_context_label().is_none() => &Label::Public,
+            Some(frame)
+                if frame.call_depth == self.call_stack.len()
+                    && frame.reconvergence_ip == backedge + 1
+                    && !matches!(&frame.label, Label::Public | Label::Custom { .. })
+                    && self.active_execution_context_label() == Some(&frame.label)
+                    && self.run_label() >= &frame.label =>
+            {
+                &frame.label
+            }
+            _ => return,
         };
-        let context = &frame.label;
-        if frame.call_depth != self.call_stack.len()
-            || frame.reconvergence_ip != backedge + 1
-            || matches!(context, Label::Public | Label::Custom { .. })
-            || self.active_execution_context_label() != Some(context)
-            || self.run_label() < context
-        {
-            return;
-        }
 
         // Leave the threshold trip to the scalar branch and stop strictly
         // before any checkpoint. A cancelled step must not write its result.
@@ -1255,44 +1333,9 @@ impl InterpreterCore {
         }
         let base = self.register_base;
         let len = self.register_width.min(self.config.max_registers as usize);
-        let input = |reg: u16| {
-            usize::from(reg) < len
-                && self
-                    .register_labels
-                    .get(base + usize::from(reg))
-                    .is_some_and(|label| Self::static_register_label(label) && label <= context)
+        let Some(specializations) = self.loop_label_specializations(ops, len, context) else {
+            return;
         };
-        // Each result joins the context with operands at or below it. The
-        // result label is therefore exactly the existing destination label,
-        // including when a later instruction reads an overwritten temporary.
-        // The integer kernel checks the update, test, exact backedge, types,
-        // aliases and range before it commits any register.
-        for op in ops.iter().take(width - 1) {
-            if usize::from(op.dst) >= len
-                || self.register_labels.get(base + usize::from(op.dst)) != Some(context)
-                || !input(op.lhs)
-                || !match op.opcode {
-                    Op::Inc | Op::Dec => true,
-                    Op::Add
-                    | Op::Sub
-                    | Op::Mul
-                    | Op::Mod
-                    | Op::BitAnd
-                    | Op::BitOr
-                    | Op::BitXor
-                    | Op::Shl
-                    | Op::Shr
-                    | Op::Ushr
-                    | Op::Lt
-                    | Op::Lte
-                    | Op::Gt
-                    | Op::Gte => input(op.rhs),
-                    _ => false,
-                }
-            {
-                return;
-            }
-        }
         let Some(window) = self.registers.value.get_mut(base..base.saturating_add(len)) else {
             return;
         };
@@ -1309,11 +1352,9 @@ impl InterpreterCore {
         };
         let steps = batch.iterations * width as u64;
         self.charge_compact_steps(steps, guard);
-        // As in the scalar labeled path, only the branch counts as a
-        // specialization. All other steps write a static register.
         self.tier_i_specialized_instructions_executed = self
             .tier_i_specialized_instructions_executed
-            .saturating_add(batch.iterations);
+            .saturating_add(batch.iterations * specializations);
         self.last_post_run_epoch = None;
         self.seed_epoch = self.seed_epoch.wrapping_add(steps - batch.iterations);
         self.note_registers_written_to(base + batch.dirty_end);

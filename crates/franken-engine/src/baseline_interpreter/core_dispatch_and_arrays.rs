@@ -14437,6 +14437,25 @@ impl InterpreterCore {
                             declined_compact = true;
                             break;
                         }
+                        // A file read can leave a private value anywhere in
+                        // the register file. A public loop test still takes
+                        // this ordinary branch, without pushing a PC frame.
+                        // Prove the loop's own label transfers at that edge.
+                        if self.ip < ip_before
+                            && pc_depth == 0
+                            && self.pc_label_stack.is_empty()
+                            && !self.all_register_labels_public
+                            && matches!(
+                                cell.opcode,
+                                CompactTier1Opcode::JumpIf | CompactTier1Opcode::JumpIfNot
+                            )
+                        {
+                            self.advance_labeled_loop(program, ip_before, checkpoint_guard);
+                            // Even an exit at ip_before + 1 must recheck the
+                            // remaining budget before executing the tail.
+                            ran_any = true;
+                            break;
+                        }
                         pending = tail;
                         1
                     };

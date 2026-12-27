@@ -1624,6 +1624,183 @@ fn labeled_counted_loop_preserves_control_fuel_promotion_and_cancellation() {
 }
 
 #[test]
+fn public_backedge_batches_stable_data_labels_and_rechecks_the_tail() {
+    use crate::checkpoint::CancellationToken;
+    use Ir3Instruction as I;
+
+    // r3 temporarily holds the product (possibly Secret), then a Public
+    // Boolean. The instruction after the loop is part of the same block.
+    let module = test_module(vec![
+        I::Mul {
+            dst: 3,
+            lhs: 0,
+            rhs: 5,
+        },
+        I::Add {
+            dst: 0,
+            lhs: 3,
+            rhs: 1,
+        },
+        I::Inc { dst: 1, src: 1 },
+        I::Lt {
+            dst: 3,
+            lhs: 1,
+            rhs: 2,
+        },
+        I::JumpIf { cond: 3, target: 0 },
+        I::Add {
+            dst: 6,
+            lhs: 0,
+            rhs: 5,
+        },
+        I::Return { value: 6 },
+    ]);
+    let plan = CompactTier1Program::compile(&module).unwrap();
+    for data in [
+        Label::Public,
+        Label::Internal,
+        Label::Secret,
+        Label::Custom {
+            name: "private".into(),
+            level: 2,
+        },
+    ] {
+        for (budget, cancel_at) in (638..=642)
+            .map(|budget| (budget, None))
+            .chain((62..=68).map(|tick| (700, Some(tick))))
+            .chain((638..=642).map(|tick| (700, Some(tick))))
+        {
+            let fresh = || {
+                let mut core = quickjs_test_core();
+                core.prepare_execution(&module).unwrap();
+                core.config.instruction_budget = budget;
+                core.jit_set_hot_threshold(17);
+                if let Some(tick) = cancel_at {
+                    let token = CancellationToken::new();
+                    token.cancel();
+                    core.config.cancellation_token = Some(token);
+                    core.config.checkpoint_density = tick;
+                }
+                core.write_reg_with_label(0, Value::Int(7), data.clone())
+                    .unwrap();
+                core.write_reg(1, Value::Int(0)).unwrap();
+                core.write_reg(2, Value::Int(128)).unwrap();
+                // This slot is outside the loop's read and write sets.
+                core.write_reg_with_label(4, Value::Int(9), Label::TopSecret)
+                    .unwrap();
+                core.write_reg(5, Value::Int(1)).unwrap();
+                core
+            };
+            let mut reference = fresh();
+            let mut fast = fresh();
+            let expected = reference.run_loop_labeled_with_compact_tier1(&module, None);
+            integer_loop::PUBLISHED_ITERATIONS.set(0);
+            let actual = fast.run_loop_labeled_with_compact_tier1(&module, Some(&plan));
+            let trips = integer_loop::PUBLISHED_ITERATIONS.get();
+            assert_eq!(actual, expected);
+            assert_eq!(fast.instructions_executed, reference.instructions_executed);
+            assert_eq!(fast.ip, reference.ip);
+            assert_eq!(fast.registers.value, reference.registers.value);
+            assert_eq!(fast.register_labels, reference.register_labels);
+            assert_eq!(fast.pc_label_stack, reference.pc_label_stack);
+            assert_eq!(fast.run_label(), reference.run_label());
+            assert_eq!(
+                fast.estimated_memory_bytes,
+                reference.estimated_memory_bytes
+            );
+            assert_eq!(fast.seed_epoch, reference.seed_epoch);
+            assert_eq!(fast.register_dirty_end, reference.register_dirty_end);
+            assert_eq!(
+                fast.jit_get_loop_iteration_count(4),
+                reference.jit_get_loop_iteration_count(4)
+            );
+            assert_eq!(fast.witness_events, reference.witness_events);
+            if let Some(tick) = cancel_at {
+                assert_eq!(actual, Err(InterpreterError::Cancelled));
+                assert_eq!(fast.instructions_executed, tick);
+            } else if budget < 642 {
+                assert_eq!(
+                    actual,
+                    Err(InterpreterError::BudgetExhausted {
+                        executed: budget,
+                        budget
+                    })
+                );
+            } else {
+                let result = actual.unwrap();
+                assert_eq!(result.value, Value::Int(8136));
+                assert_eq!(result.label, data);
+                assert_eq!(fast.jit_get_loop_iteration_count(4), 127);
+                assert_eq!(fast.get_register_label(3).unwrap(), &Label::Public);
+                if matches!(data, Label::Custom { .. }) {
+                    assert_eq!(trips, 0);
+                } else {
+                    assert!(trips > 64);
+                    let expected_specializations = if data == Label::Public { 641 } else { 384 };
+                    assert_eq!(
+                        fast.tier_i_specialized_instructions_executed,
+                        expected_specializations
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn public_backedge_waits_for_labels_to_propagate_between_trips() {
+    use Ir3Instruction as I;
+
+    // A Secret input reaches r5 after one trip, r4 after two and r0
+    // after three. Publishing from either earlier edge loses a label.
+    let module = test_module(vec![
+        I::Add {
+            dst: 0,
+            lhs: 0,
+            rhs: 4,
+        },
+        I::Add {
+            dst: 4,
+            lhs: 4,
+            rhs: 5,
+        },
+        I::Div {
+            dst: 5,
+            lhs: 6,
+            rhs: 7,
+        },
+        I::Inc { dst: 1, src: 1 },
+        I::Lt {
+            dst: 3,
+            lhs: 1,
+            rhs: 2,
+        },
+        I::JumpIf { cond: 3, target: 0 },
+        I::Return { value: 0 },
+    ]);
+    let plan = CompactTier1Program::compile(&module).unwrap();
+    let mut core = quickjs_test_core();
+    core.prepare_execution(&module).unwrap();
+    core.jit_set_hot_threshold(1000);
+    for reg in [0, 1, 4, 5] {
+        core.write_reg(reg, Value::Int(0)).unwrap();
+    }
+    core.write_reg(2, Value::Int(128)).unwrap();
+    core.write_reg_with_label(6, Value::Int(1), Label::Secret)
+        .unwrap();
+    core.write_reg(7, Value::Int(2)).unwrap();
+    integer_loop::PUBLISHED_ITERATIONS.set(0);
+    let result = core
+        .run_loop_labeled_with_compact_tier1(&module, Some(&plan))
+        .unwrap();
+    // r0 adds half the integers from 1 through 126, all exact in binary64.
+    assert_eq!(result.value, Value::Float(Float64::new(4000.5)));
+    assert_eq!(result.label, Label::Secret);
+    assert_eq!(core.instructions_executed, 128 * 6 + 1);
+    assert_eq!(integer_loop::PUBLISHED_ITERATIONS.get(), 125);
+}
+
+#[test]
 fn cold_exports_and_top_level_await_never_activate_an_initializer_plan() {
     use crate::module_resolver::{AllowAllPolicy, DeterministicModuleResolver, ModuleDefinition};
 

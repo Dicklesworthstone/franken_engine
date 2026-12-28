@@ -11,6 +11,7 @@ use frankenengine_engine::execution_orchestrator::{
     ExecutionOrchestrator, ExtensionPackage, OrchestratorConfig, OrchestratorResult,
 };
 use frankenengine_engine::hash_tiers::ContentHash;
+use frankenengine_engine::runtime_config::{NodeBuiltinTarget, RuntimeConfig};
 
 fn write_tree(root: &Path, files: &[(&str, &str)]) {
     for (name, source) in files {
@@ -36,6 +37,16 @@ fn run_with_integrity(
     lane: LaneChoice,
     expected: Option<BTreeMap<String, String>>,
 ) -> Result<OrchestratorResult, String> {
+    run_for_target(root, entry, lane, expected, NodeBuiltinTarget::default())
+}
+
+fn run_for_target(
+    root: &Path,
+    entry: &str,
+    lane: LaneChoice,
+    expected: Option<BTreeMap<String, String>>,
+    target: NodeBuiltinTarget,
+) -> Result<OrchestratorResult, String> {
     let entry = root.join(entry);
     let package = ExtensionPackage {
         extension_id: "package-scope-regression".to_string(),
@@ -46,11 +57,17 @@ fn run_with_integrity(
         version: "1.0.0".to_string(),
         metadata: Default::default(),
     };
-    let mut orchestrator = ExecutionOrchestrator::new(OrchestratorConfig {
-        force_lane: Some(lane),
-        commonjs_entry: true,
-        ..OrchestratorConfig::default()
-    });
+    let mut runtime = RuntimeConfig::default();
+    runtime.execution.node_builtins = target;
+    let mut orchestrator = ExecutionOrchestrator::try_new_lab_with_runtime_config(
+        OrchestratorConfig {
+            force_lane: Some(lane),
+            commonjs_entry: true,
+            ..OrchestratorConfig::default()
+        },
+        runtime,
+    )
+    .expect("package scope runtime");
     if let Some(expected) = expected {
         orchestrator.set_expected_imported_module_hashes(expected);
     }
@@ -272,6 +289,20 @@ fn assert_refused(files: &[(&str, &str)], entry: &str, diagnostic: &str) {
     }
 }
 
+fn assert_missing_module(files: &[(&str, &str)], message: &str) {
+    let root = tempfile::tempdir().expect("module root");
+    write_tree(root.path(), files);
+    let canonical = root.path().canonicalize().unwrap();
+    let expected = format!(
+        "interpreter: uncaught exception: Error: {message}; execution cell close succeeded"
+    )
+    .replace("<root>", &canonical.to_string_lossy());
+    for lane in [LaneChoice::QuickJs, LaneChoice::V8] {
+        let error = run(root.path(), "app.cjs", lane).expect_err("resolution must fail");
+        assert_eq!(error, expected, "{lane:?}");
+    }
+}
+
 #[test]
 fn self_reference_precedes_installed_namesake_and_shares_module_identity() {
     assert_output(
@@ -364,7 +395,7 @@ fn self_reference_requires_an_exports_map_and_does_not_probe_extensions() {
             &["installed"],
         );
     }
-    assert_refused(
+    assert_missing_module(
         &[
             (
                 "package.json",
@@ -377,8 +408,7 @@ fn self_reference_requires_an_exports_map_and_does_not_probe_extensions() {
                 "module.exports = 'wrong fallback';",
             ),
         ],
-        "app.cjs",
-        "module not found",
+        "Cannot find module '<root>/target'",
     );
 }
 
@@ -648,7 +678,7 @@ fn private_imports_do_not_inherit_through_empty_nested_scopes_or_node_modules() 
         "nested/app.cjs",
         "is not defined",
     );
-    assert_refused(
+    assert_missing_module(
         &[
             ("package.json", r##"{"imports":{"#value":"./outer.cjs"}}"##),
             ("outer.cjs", "throw 'consumer private value leaked';"),
@@ -658,8 +688,7 @@ fn private_imports_do_not_inherit_through_empty_nested_scopes_or_node_modules() 
                 "module.exports = require('#value');",
             ),
         ],
-        "app.cjs",
-        "module not found",
+        "Cannot find module '#value'\nRequire stack:\n- <root>/node_modules/dependency/index.js\n- <root>/app.cjs",
     );
 }
 
@@ -685,21 +714,94 @@ fn excluded_private_imports_never_fall_back_to_files_or_installed_names() {
 
 #[test]
 fn private_imports_use_exact_files_and_do_not_retry_missing_selected_targets() {
-    for manifest in [
-        r##"{"imports":{"#value":"./value"}}"##,
-        r##"{"imports":{"#value":["./missing.cjs","./value.cjs"]}}"##,
-        r##"{"imports":{"#value":["missing-package","./value.cjs"]}}"##,
+    for (manifest, target) in [
+        (r##"{"imports":{"#value":"./value"}}"##, "<root>/value"),
+        (
+            r##"{"imports":{"#value":["./missing.cjs","./value.cjs"]}}"##,
+            "<root>/missing.cjs",
+        ),
+        (
+            r##"{"imports":{"#value":["missing-package","./value.cjs"]}}"##,
+            "#value",
+        ),
     ] {
-        assert_refused(
+        assert_missing_module(
             &[
                 ("package.json", manifest),
                 ("app.cjs", "require('#value');"),
                 ("value.cjs", "throw 'incorrect missing-target fallback';"),
                 ("value.js", "throw 'incorrect extension probing';"),
             ],
-            "app.cjs",
-            "module not found",
+            &format!("Cannot find module '{target}'"),
         );
+    }
+}
+
+#[test]
+fn missing_package_targets_report_the_selecting_map_without_a_require_stack() {
+    let root = tempfile::tempdir().expect("module root");
+    write_tree(
+        root.path(),
+        &[
+            (
+                "package.json",
+                r##"{"name":"self-pkg","exports":"./self.js","imports":{"#x":"mapped","#local":"./file.js","#absent":"missing-dependency"}}"##,
+            ),
+            (
+                "node_modules/mapped/package.json",
+                r#"{"exports":"./target.js"}"#,
+            ),
+            (
+                "app.cjs",
+                r#"
+                function report(e) {
+                    console.log(Object.keys(e).join(','), e.code, e.message, e.path, e.requireStack);
+                }
+                for (const name of ['self-pkg','mapped','#x','#local','#absent']) {
+                    try { require(name); } catch (e) { report(e); }
+                    try { require.resolve(name); } catch (e) { report(e); }
+                    try { require.resolve(name, {paths:[__dirname]}); } catch (e) { report(e); }
+                }
+                "#,
+            ),
+        ],
+    );
+    let base = root.path().canonicalize().unwrap().display().to_string();
+    let manifest = format!("{base}/package.json");
+    let dependency = format!("{base}/node_modules/mapped");
+    for (node, self_path) in [
+        (NodeBuiltinTarget::Node22, &manifest),
+        (NodeBuiltinTarget::Node24, &base),
+        (NodeBuiltinTarget::Node26, &base),
+    ] {
+        let missing = |file: &str, path: &str| {
+            format!(
+                "code,path MODULE_NOT_FOUND Cannot find module '{base}/{file}' {path} undefined"
+            )
+        };
+        let expected = [
+            missing("self.js", self_path),
+            missing("node_modules/mapped/target.js", &dependency),
+            missing("node_modules/mapped/target.js", &manifest),
+            missing("file.js", &manifest),
+            "code MODULE_NOT_FOUND Cannot find module '#absent' undefined undefined".to_string(),
+        ];
+        for lane in [LaneChoice::QuickJs, LaneChoice::V8] {
+            let result = run_for_target(root.path(), "app.cjs", lane, None, node).unwrap();
+            let lines: Vec<_> = result
+                .console_output
+                .iter()
+                .map(|line| &line.message)
+                .collect();
+            assert_eq!(
+                lines,
+                expected
+                    .iter()
+                    .flat_map(|line| std::iter::repeat_n(line, 3))
+                    .collect::<Vec<_>>(),
+                "{lane:?} {node:?}"
+            );
+        }
     }
 }
 

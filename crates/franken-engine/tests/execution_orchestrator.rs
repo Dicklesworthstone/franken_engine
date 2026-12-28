@@ -4081,6 +4081,14 @@ fn package_conditions_reject_invalid_configuration_before_execution() {
 fn commonjs_require_refuses_unexported_and_missing_packages_bd_4dme3() {
     let root = tempfile::tempdir().expect("module root tempdir");
     write_tree(root.path(), NODE_MODULES_FIXTURE);
+    let missing = format!(
+        "Cannot find module 'not-installed'\nRequire stack:\n- {}",
+        root.path()
+            .canonicalize()
+            .unwrap()
+            .join("missing.js")
+            .display()
+    );
     let cases = [
         ("unexported-file.js", "with-exports/cjs.js", "not exported"),
         (
@@ -4088,7 +4096,7 @@ fn commonjs_require_refuses_unexported_and_missing_packages_bd_4dme3() {
             "with-exports/internal/hidden",
             "not exported",
         ),
-        ("missing.js", "not-installed", "module not found"),
+        ("missing.js", "not-installed", missing.as_str()),
     ];
     for (file, specifier, expected) in cases {
         let entry = root.path().join(file);

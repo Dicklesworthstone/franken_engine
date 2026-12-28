@@ -17304,6 +17304,12 @@ pub enum ModuleResolutionFailureReason {
     NativeAddonUnsupported,
     /// Other resolution failure with descriptive reason.
     Other(String),
+    /// An exports or imports map selected a missing CommonJS target.
+    /// An absent external package leaves only the original private alias.
+    PackageTargetNotFound {
+        target: String,
+        path: Option<String>,
+    },
 }
 
 impl ModuleResolutionFailureReason {
@@ -17311,7 +17317,7 @@ impl ModuleResolutionFailureReason {
         match self {
             Self::BareSpecifiersNotSupported => "bare specifiers not supported",
             Self::MalformedSpecifier => "malformed specifier",
-            Self::ModuleNotFound => "module not found",
+            Self::ModuleNotFound | Self::PackageTargetNotFound { .. } => "module not found",
             Self::PackagePathNotExported => "package subpath is not exported",
             Self::PackageImportNotDefined => "package import is not defined",
             Self::NativeAddonUnsupported => "native addons are not supported",
@@ -17352,7 +17358,9 @@ impl fmt::Display for ModuleResolutionFailureReason {
         match self {
             Self::BareSpecifiersNotSupported => write!(f, "bare specifiers not supported"),
             Self::MalformedSpecifier => write!(f, "malformed specifier"),
-            Self::ModuleNotFound => write!(f, "module not found"),
+            Self::ModuleNotFound | Self::PackageTargetNotFound { .. } => {
+                write!(f, "module not found")
+            }
             Self::PackagePathNotExported => write!(f, "package subpath is not exported"),
             Self::PackageImportNotDefined => write!(f, "package import is not defined"),
             Self::NativeAddonUnsupported => write!(f, "native addons are not supported"),

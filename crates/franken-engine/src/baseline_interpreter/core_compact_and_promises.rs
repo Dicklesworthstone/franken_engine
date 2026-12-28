@@ -16398,7 +16398,8 @@ impl InterpreterCore {
             details: "module:require apply hostcall missing module context".to_string(),
         })?;
         match self.require_module_from(module, &specifier, loaded_from) {
-            // Node names the request as written, not the resolved path.
+            // Ordinary misses name the request. Package maps can instead
+            // supply a selected file and the path of its owning map.
             Err(InterpreterError::ModuleResolutionFailed { reason, .. }) => {
                 self.require_failure(module, args.start, specifier.as_ref(), &reason)
             }
@@ -16421,19 +16422,24 @@ impl InterpreterCore {
             .as_deref()
             .and_then(|id| self.module_state.modules.get(id))
             .and_then(|record| record.cjs_module_object);
-        let Some(issuer) = issuer.filter(|_| {
-            !specifier.starts_with("node:")
-                && matches!(
+        let (issuer, target, path) = match (issuer, reason) {
+            (
+                Some(id),
+                ModuleResolutionFailureReason::ModuleNotFound
+                | ModuleResolutionFailureReason::BareSpecifiersNotSupported,
+            ) if !specifier.starts_with("node:") => (Some(id), specifier, None),
+            // A selected target fails before Node walks the require stack.
+            // In particular, do not invoke a caller's filename getter.
+            (Some(_), ModuleResolutionFailureReason::PackageTargetNotFound { target, path }) => {
+                (None, target.as_str(), path.as_deref())
+            }
+            _ => {
+                return Err(self.throw_module_resolution_failure(
+                    specifier,
                     reason,
-                    ModuleResolutionFailureReason::ModuleNotFound
-                        | ModuleResolutionFailureReason::BareSpecifiersNotSupported
-                )
-        }) else {
-            return Err(self.throw_module_resolution_failure(
-                specifier,
-                reason,
-                ImportStyle::Require,
-            ));
+                    ImportStyle::Require,
+                ));
+            }
         };
         let observation = self.begin_property_observation([request_register])?;
         // A filename getter can detach an ancestor while its earlier
@@ -16444,7 +16450,7 @@ impl InterpreterCore {
         let result = (|| {
             let mut names = Vec::new();
             let mut seen = BTreeSet::new();
-            let mut owner = Value::Object(issuer);
+            let mut owner = issuer.map_or(Value::Undefined, Value::Object);
             while owner.is_truthy() {
                 self.json_charge_work()?;
                 if let Value::Object(id) = &owner {
@@ -16482,8 +16488,15 @@ impl InterpreterCore {
             // Node gathers the values before joining them. A custom toString
             // can run guest code, so keep its order and the original values.
             message.push_text(self, "Cannot find module '")?;
-            message.push_text(self, specifier)?;
-            message.push_text(self, "'\nRequire stack:")?;
+            message.push_text(self, target)?;
+            message.push_text(
+                self,
+                if issuer.is_some() {
+                    "'\nRequire stack:"
+                } else {
+                    "'"
+                },
+            )?;
             for name in &names {
                 message.push_text(self, "\n- ")?;
                 if !name.is_nullish() {
@@ -16494,7 +16507,9 @@ impl InterpreterCore {
             }
             let text = message.finish(self)?;
             let label = self.json_parse_context_label()?;
-            let stack = self.alloc_protocol_array_with_label(&names, &label)?;
+            let stack = issuer
+                .map(|_| self.alloc_protocol_array_with_label(&names, &label))
+                .transpose()?;
             let prototype = self.ensure_builtin_prototype("Error")?;
             let error = self.alloc_object_with_prototype(Some(prototype))?;
             self.initialize_error_object_with_label(
@@ -16505,7 +16520,16 @@ impl InterpreterCore {
                 None,
             )?;
             self.set_object_property(error, "code".into(), Value::str("MODULE_NOT_FOUND"))?;
-            self.json_store_parsed_property(error, "requireStack".into(), Value::Object(stack))?;
+            if let Some(stack) = stack {
+                self.json_store_parsed_property(
+                    error,
+                    "requireStack".into(),
+                    Value::Object(stack),
+                )?;
+            } else if let Some(path) = path {
+                StringOutputBuffer::reserve(self, &mut scratch, Self::estimate_string_bytes(path))?;
+                self.json_store_parsed_property(error, "path".into(), Value::str(path))?;
+            }
             Err(self.throw_guest_value(Value::Object(error), label)?)
         })();
         message.release(self);

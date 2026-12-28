@@ -105,8 +105,11 @@ fn package_condition_matches(condition: &str, conditions: &[&str]) -> bool {
 /// Private imports use PACKAGE_RESOLVE even when their caller is `require`.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum PackageLookupMode {
-    CommonJs,
+    CommonJs(NodeBuiltinTarget),
     PackageUrl,
+    /// An external target of a CommonJS imports map. It uses exact package
+    /// URLs but reports a missing file against the original imports map.
+    CommonJsImport,
     /// Offline browser builds select import/browser conditions and may use
     /// the conventional ESM `module` entry when no exports map exists.
     BrowserEsm,
@@ -911,6 +914,34 @@ struct PackageFileSelection<'a> {
     root: &'a Path,
     module_entry: bool,
     browser_format: Option<&'a std::cell::Cell<BrowserModuleFormat>>,
+    mapped_by: Option<PackageMapPath<'a>>,
+}
+
+/// The path on a CommonJS error identifies the map that selected the
+/// missing file. Only construct its string on a lookup miss.
+enum PackageMapPath<'a> {
+    Directory(&'a Path),
+    Manifest(&'a Path),
+}
+
+impl<'a> PackageMapPath<'a> {
+    fn self_reference(scope: &'a Path, node: NodeBuiltinTarget) -> Self {
+        match node {
+            NodeBuiltinTarget::Node22 => Self::Manifest(scope),
+            NodeBuiltinTarget::Node24 | NodeBuiltinTarget::Node26 => Self::Directory(scope),
+        }
+    }
+
+    fn missing(self, target: &Path) -> ModuleResolutionFailureReason {
+        let path = match self {
+            Self::Directory(directory) => directory.display().to_string(),
+            Self::Manifest(scope) => scope.join("package.json").display().to_string(),
+        };
+        ModuleResolutionFailureReason::PackageTargetNotFound {
+            target: target.display().to_string(),
+            path: Some(path),
+        }
+    }
 }
 
 /// Runtime and offline builds share package selection. Callers supply their
@@ -952,6 +983,13 @@ fn resolve_named_package_from<E>(
                 root,
                 module_entry: false,
                 browser_format,
+                mapped_by: match mode {
+                    PackageLookupMode::CommonJs(node) => {
+                        Some(PackageMapPath::self_reference(&scope, node))
+                    }
+                    PackageLookupMode::CommonJsImport => Some(PackageMapPath::Manifest(start)),
+                    _ => None,
+                },
             },
             read_manifest,
             confine_browser_file,
@@ -975,7 +1013,7 @@ fn resolve_named_package_from<E>(
         let package_dir = modules_dir.join(name);
         let legacy_require = matches!(
             mode,
-            PackageLookupMode::CommonJs | PackageLookupMode::BrowserCommonJs
+            PackageLookupMode::CommonJs(_) | PackageLookupMode::BrowserCommonJs
         );
         if !legacy_require && !package_dir.is_dir() {
             continue;
@@ -998,6 +1036,13 @@ fn resolve_named_package_from<E>(
                     root,
                     module_entry: false,
                     browser_format,
+                    mapped_by: match mode {
+                        PackageLookupMode::CommonJs(_) => {
+                            Some(PackageMapPath::Directory(&package_dir))
+                        }
+                        PackageLookupMode::CommonJsImport => Some(PackageMapPath::Manifest(start)),
+                        _ => None,
+                    },
                 },
                 read_manifest,
                 confine_browser_file,
@@ -1030,6 +1075,7 @@ fn resolve_named_package_from<E>(
                         root,
                         module_entry: false,
                         browser_format,
+                        mapped_by: None,
                     },
                     read_manifest,
                     confine_browser_file,
@@ -1076,6 +1122,8 @@ fn resolve_named_package_from<E>(
                 root,
                 module_entry: module_entry.is_some(),
                 browser_format,
+                mapped_by: (mode == PackageLookupMode::CommonJsImport)
+                    .then_some(PackageMapPath::Manifest(start)),
             },
             read_manifest,
             confine_browser_file,
@@ -1096,9 +1144,13 @@ fn resolved_package_file<E>(
         root,
         module_entry,
         browser_format,
+        mapped_by,
     } = selection;
     if !target.is_file() {
-        return Err(failed(ModuleResolutionFailureReason::ModuleNotFound));
+        let reason = mapped_by.map_or(ModuleResolutionFailureReason::ModuleNotFound, |map| {
+            map.missing(&target)
+        });
+        return Err(failed(reason));
     }
     if let Some(selected) = browser_format {
         // Format belongs to the canonical target's nearest package scope,
@@ -1229,6 +1281,7 @@ pub(crate) fn resolve_browser_package<E>(
                     root,
                     module_entry: false,
                     browser_format: Some(&format),
+                    mapped_by: None,
                 },
                 read_manifest,
                 confine_file,
@@ -1634,7 +1687,8 @@ impl InterpreterCore {
                     .map_err(failed)?;
             self.raise_for_host_file(&target)?;
             if !target.is_file() {
-                return Err(failed(ModuleResolutionFailureReason::ModuleNotFound));
+                let map = PackageMapPath::self_reference(&scope, self.config.node_builtins);
+                return Err(failed(map.missing(&target)));
             }
             self.contained_require_search_base(specifier, &root, &target)?;
             let canonical = self.canonicalize_module_candidate(specifier, &target)?;
@@ -1660,7 +1714,9 @@ impl InterpreterCore {
                     // A selected exports entry owns the answer even if missing;
                     // another installation cannot replace the selected package.
                     if !target.is_file() {
-                        return Err(failed(ModuleResolutionFailureReason::ModuleNotFound));
+                        return Err(failed(
+                            PackageMapPath::Directory(&package_directory).missing(&target),
+                        ));
                     }
                     self.contained_require_search_base(specifier, &root, &target)?;
                     let canonical = self.canonicalize_module_candidate(specifier, &target)?;
@@ -1692,7 +1748,7 @@ impl InterpreterCore {
         match self.resolve_bare_package_specifier(
             specifier,
             &conditions,
-            PackageLookupMode::CommonJs,
+            PackageLookupMode::CommonJs(self.config.node_builtins),
         )? {
             ModuleResolutionTarget::File(path) => Ok(path),
             ModuleResolutionTarget::Native(_) => Err(InterpreterError::ModuleResolutionFailed {
@@ -2013,9 +2069,13 @@ impl InterpreterCore {
         {
             let target = resolve_package_imports_target(&scope, specifier, imports, conditions)
                 .map_err(failed)?;
+            let commonjs = matches!(mode, PackageLookupMode::CommonJs(_));
             return match target {
                 ExportsTargetResolution::Found(path) if path.is_file() => {
                     Ok(ModuleResolutionTarget::File(path))
+                }
+                ExportsTargetResolution::Found(path) if commonjs => {
+                    Err(failed(PackageMapPath::Manifest(&scope).missing(&path)))
                 }
                 ExportsTargetResolution::Package(target) => self
                     .resolve_named_require_from(
@@ -2023,9 +2083,22 @@ impl InterpreterCore {
                         &scope,
                         &root,
                         conditions,
-                        PackageLookupMode::PackageUrl,
+                        if commonjs {
+                            PackageLookupMode::CommonJsImport
+                        } else {
+                            PackageLookupMode::PackageUrl
+                        },
                     )
                     .map_err(|error| match error {
+                        InterpreterError::ModuleResolutionFailed {
+                            reason: ModuleResolutionFailureReason::ModuleNotFound,
+                            ..
+                        } if commonjs => {
+                            failed(ModuleResolutionFailureReason::PackageTargetNotFound {
+                                target: specifier.to_string(),
+                                path: None,
+                            })
+                        }
                         InterpreterError::ModuleResolutionFailed { reason, .. } => failed(reason),
                         other => other,
                     }),
@@ -2787,7 +2860,10 @@ mod tests {
         );
         let core = package_test_core(root.path());
         for (conditions, mode) in [
-            (REQUIRE_EXPORT_CONDITIONS, PackageLookupMode::CommonJs),
+            (
+                REQUIRE_EXPORT_CONDITIONS,
+                PackageLookupMode::CommonJs(core.config.node_builtins),
+            ),
             (IMPORT_EXPORT_CONDITIONS, PackageLookupMode::PackageUrl),
         ] {
             for request in ["#exact", "#root"] {
@@ -2899,7 +2975,10 @@ mod tests {
             .expect_err("outside manifest must fail containment")
             .to_string();
         for (conditions, mode) in [
-            (REQUIRE_EXPORT_CONDITIONS, PackageLookupMode::CommonJs),
+            (
+                REQUIRE_EXPORT_CONDITIONS,
+                PackageLookupMode::CommonJs(core.config.node_builtins),
+            ),
             (IMPORT_EXPORT_CONDITIONS, PackageLookupMode::PackageUrl),
         ] {
             let actual = core
@@ -2951,7 +3030,10 @@ mod tests {
         .expect("contained manifest symlink");
         let core = package_test_core(root.path());
         for (conditions, mode) in [
-            (REQUIRE_EXPORT_CONDITIONS, PackageLookupMode::CommonJs),
+            (
+                REQUIRE_EXPORT_CONDITIONS,
+                PackageLookupMode::CommonJs(core.config.node_builtins),
+            ),
             (IMPORT_EXPORT_CONDITIONS, PackageLookupMode::PackageUrl),
         ] {
             assert_eq!(
@@ -3180,7 +3262,7 @@ mod tests {
             for (conditions, mode, expected) in [
                 (
                     REQUIRE_EXPORT_CONDITIONS,
-                    PackageLookupMode::CommonJs,
+                    PackageLookupMode::CommonJs(core.config.node_builtins),
                     &case.require,
                 ),
                 (

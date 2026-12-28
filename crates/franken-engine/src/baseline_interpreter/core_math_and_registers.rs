@@ -5136,6 +5136,9 @@ impl InterpreterCore {
                     | ModuleResolutionFailureReason::InvalidPackageConfig(reason)
                     | ModuleResolutionFailureReason::InvalidPackageSpecifier(reason)
                     | ModuleResolutionFailureReason::Other(reason) => string(reason),
+                    ModuleResolutionFailureReason::PackageTargetNotFound { target, path } => {
+                        string(target).saturating_add(path.as_deref().map_or(0, string))
+                    }
                     ModuleResolutionFailureReason::BareSpecifiersNotSupported
                     | ModuleResolutionFailureReason::MalformedSpecifier
                     | ModuleResolutionFailureReason::ModuleNotFound

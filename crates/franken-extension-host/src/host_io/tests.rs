@@ -2070,7 +2070,7 @@ fn a_directory_entry_tells_a_socket_and_records_only_special_kinds() {
     // be longer than that. A node of this kind has no such limit.
     rustix::fs::mknodat(
         rustix::fs::CWD,
-        &scratch.path.join("s.sock"),
+        scratch.path.join("s.sock"),
         rustix::fs::FileType::Socket,
         rustix::fs::Mode::RUSR,
         0,

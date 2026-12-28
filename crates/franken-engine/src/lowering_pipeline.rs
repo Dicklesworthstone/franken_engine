@@ -118,7 +118,7 @@ const CLASS_EXPRESSION_SELF_CAPTURE_PREFIX: &str = "\0class-expression-self\0";
 const CHILD_CAPTURE_BINDING_SENTINEL_PREFIX: &str = "\0child-capture\0";
 const RUNTIME_LEXICAL_BINDING_NAME_PREFIX: &str = "\0runtime-lexical\0";
 const TYPEOF_DYNAMIC_NAME_SENTINEL_PREFIX: &str = "\0typeof-dynamic\0";
-const AUTHENTICATED_COMMONJS_RUNTIME_BINDINGS: [&str; 5] =
+pub(crate) const AUTHENTICATED_COMMONJS_RUNTIME_BINDINGS: [&str; 5] =
     ["require", "exports", "module", "__filename", "__dirname"];
 /// Records the binding id of the authenticated CommonJS `require` so builtin
 /// recognizers can tell it from a source declaration. It carries the lexical

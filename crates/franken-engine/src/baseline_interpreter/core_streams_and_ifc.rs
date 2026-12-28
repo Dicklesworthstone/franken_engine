@@ -15223,12 +15223,17 @@ impl InterpreterCore {
                         ParseGoal::Script,
                         &self.config.module_parser_options,
                     );
-                    if script.as_ref().is_err_and(|error| {
-                        !matches!(
+                    let try_module = match &script {
+                        Ok(tree) => {
+                            crate::package_intake::redeclares_commonjs_parameter(&tree.body)
+                        }
+                        Err(error) => !matches!(
                             error.code,
                             ParseErrorCode::BudgetExceeded | ParseErrorCode::SourceTooLarge
-                        )
-                    }) {
+                        ),
+                    };
+                    if try_module {
+                        drop(script);
                         (
                             ParseGoal::Module,
                             CanonicalEs2020Parser.parse_module_file_with_options(

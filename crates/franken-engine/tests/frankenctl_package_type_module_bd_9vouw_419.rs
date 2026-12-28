@@ -10,6 +10,95 @@ use std::process::Command;
 #[path = "support/persistent_scratch_dir.rs"]
 mod persistent_scratch_dir;
 
+fn cli(args: &[&str]) -> serde_json::Value {
+    let output = Command::new(env!("CARGO_BIN_EXE_frankenctl"))
+        .args(args)
+        .output()
+        .expect("frankenctl should execute");
+    assert!(
+        output.status.success(),
+        "{args:?}: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    serde_json::from_slice(&output.stdout).expect("CLI JSON")
+}
+
+#[test]
+fn untyped_entry_and_dependencies_agree_on_wrapper_bindings_bd_9vouw_541() {
+    let root = persistent_scratch_dir::ScratchDir::new("bd_9vouw_541");
+    let dir = root.path();
+    for (name, source) in [
+        ("package.json", "{}"),
+        (
+            "child.js",
+            "let require = 4; console.log(this === undefined, require);",
+        ),
+        ("parent.cjs", "require('./child.js');"),
+        ("parent.mjs", "import './child.js';"),
+        (
+            "child.ts",
+            "const require: number = 4; console.log(this === undefined, require);",
+        ),
+        (
+            "agent.json",
+            r#"{
+            "schema_version":"franken-engine.agent-sandbox-manifest.v1",
+            "agent_id":"entry-goals",
+            "tool_grants":[
+                {"tool_name":"builtins","capability_tag":"builtin"},
+                {"tool_name":"modules","capability_tag":"module_load"}
+            ]
+        }"#,
+        ),
+    ] {
+        std::fs::write(dir.join(name), source).expect("fixture");
+    }
+    for name in ["child.js", "child.ts", "parent.cjs", "parent.mjs"] {
+        let path = dir.join(name);
+        let report = cli(&[
+            "run",
+            "--input",
+            path.to_str().unwrap(),
+            "--extension-id",
+            "entry-goals",
+        ]);
+        assert_eq!(report["console_output"][0]["message"], "true 4", "{name}");
+    }
+    let child = dir.join("child.js");
+    let input = child.to_str().unwrap();
+    let check = cli(&["check", input, "--format", "json"]);
+    assert_eq!(check["parse_goal"], "module");
+    assert_eq!(check["analyzable"], true);
+    let compile = cli(&[
+        "compile",
+        "--input",
+        input,
+        "--out",
+        dir.join("ir.json").to_str().unwrap(),
+    ]);
+    assert_eq!(compile["parse_goal"], "module");
+    let sandbox = cli(&[
+        "agent-sandbox",
+        "--input",
+        input,
+        "--manifest",
+        dir.join("agent.json").to_str().unwrap(),
+    ]);
+    assert_eq!(sandbox["replay"]["parse_goal"], "module");
+    assert_eq!(sandbox["replay"]["console_output"][0]["message"], "true 4");
+    let script = cli(&[
+        "run",
+        "--input",
+        input,
+        "--extension-id",
+        "entry-goals",
+        "--goal",
+        "script",
+    ]);
+    assert_eq!(script["parse_goal"], "script");
+    assert_eq!(script["console_output"][0]["message"], "false 4");
+}
+
 #[test]
 fn a_js_entry_of_a_module_package_runs_as_an_es_module() {
     let root = persistent_scratch_dir::ScratchDir::new("bd_9vouw_419");

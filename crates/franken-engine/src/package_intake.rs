@@ -58,12 +58,13 @@ use crate::authority_footprint::{
 };
 use crate::capability::RuntimeCapability;
 use crate::import_attributes::ImportAttributes;
+use crate::lowering_pipeline::AUTHENTICATED_COMMONJS_RUNTIME_BINDINGS;
 use crate::module_compatibility_matrix::CompatibilityMode;
 use crate::module_resolver::{
     AllowAllPolicy, DeterministicModuleResolver, ImportStyle, ModuleDefinition, ModuleDependency,
     ModuleRequest, ModuleResolver, ModuleSyntax, ResolutionContext,
 };
-use crate::parser::{CanonicalEs2020Parser, ParserOptions};
+use crate::parser::{CanonicalEs2020Parser, ParseErrorCode, ParserOptions};
 use crate::ts_normalization::prepare_source_entry_for_public_entrypoints;
 
 /// Schema id stamped on every emitted intake report and `run_manifest.json`.
@@ -719,18 +720,71 @@ pub fn goal_of_file(input: &Path, parser_options: &ParserOptions) -> (ParseGoal,
     }
 }
 
-/// Whether a file is an ES module by its syntax alone: it does not parse as a
-/// script, and as a module it does or gets further. The module loader applies
-/// the same test to a dependency. Only a file with one of the words that can
-/// make the difference is parsed for it.
+/// A script can parse successfully but be invalid inside Node's CommonJS
+/// wrapper. Only a lexical declaration in the wrapper's own scope collides
+/// with its parameters. A var or function declaration can reuse a parameter.
+pub(crate) fn redeclares_commonjs_parameter(body: &[Statement]) -> bool {
+    let parameter = |name: &str| AUTHENTICATED_COMMONJS_RUNTIME_BINDINGS.contains(&name);
+    body.iter().any(|statement| match statement {
+        Statement::VariableDeclaration(declaration) if declaration.kind.is_lexical() => {
+            declaration.declarations.iter().any(|binding| {
+                if let Some(name) = binding.pattern.as_identifier() {
+                    parameter(name)
+                } else {
+                    binding.pattern.binding_names().into_iter().any(parameter)
+                }
+            })
+        }
+        Statement::ClassDeclaration(class) => class.name.as_deref().is_some_and(parameter),
+        _ => false,
+    })
+}
+
+/// Avoid a detection parse for ordinary CommonJS files. Be conservative
+/// about escapes, destructuring and comments. Only the AST decides the goal.
+fn needs_syntax_probe(source: &str) -> bool {
+    if source.contains("import")
+        || source.contains("await")
+        || source.match_indices("export").any(|(offset, word)| {
+            // In particular, the CommonJS name `exports` is one identifier.
+            !matches!(
+                source.as_bytes().get(offset + word.len()),
+                Some(b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' | b'_' | b'$')
+            )
+        })
+    {
+        return true;
+    }
+    if !["let", "const", "class", "using"]
+        .iter()
+        .any(|keyword| source.contains(keyword))
+    {
+        return false;
+    }
+    source.contains("\\u")
+        || AUTHENTICATED_COMMONJS_RUNTIME_BINDINGS
+            .into_iter()
+            .any(|name| {
+                source.match_indices(name).any(|(offset, word)| {
+                    let before = &source[..offset];
+                    let after = &source[offset + word.len()..];
+                    // Direct calls, call arguments and member accesses cannot
+                    // declare a wrapper parameter. Do keep ...rest bindings
+                    // and the closing bracket of an array pattern.
+                    (!before.ends_with('.') || before.ends_with("..."))
+                        && !after.starts_with(['.', '(', ')', '['])
+                })
+            })
+}
+
+/// An ambiguous file starts as CommonJS. If parsing fails, prefer the goal
+/// which gets further into the file so malformed declarations keep their
+/// original diagnostics. Parser budget failures never trigger a second parse.
 fn has_module_syntax(input: &Path, parser_options: &ParserOptions) -> bool {
     let Ok(source) = std::fs::read_to_string(input) else {
         return false;
     };
-    if !["import", "export", "await"]
-        .iter()
-        .any(|word| source.contains(word))
-    {
+    if !needs_syntax_probe(&source) {
         return false;
     }
     let Ok(prepared) = prepare_source_entry_for_public_entrypoints(
@@ -742,16 +796,31 @@ fn has_module_syntax(input: &Path, parser_options: &ParserOptions) -> bool {
     ) else {
         return false;
     };
-    let reach = |goal| {
-        CanonicalEs2020Parser
-            .parse_with_options(prepared.prepared_source.as_str(), goal, parser_options)
-            .map_or_else(
-                |error| error.span.map_or(0, |span| span.start_offset),
-                |_| u64::MAX,
-            )
+    let parse = |goal| {
+        CanonicalEs2020Parser.parse_with_options(
+            prepared.prepared_source.as_str(),
+            goal,
+            parser_options,
+        )
     };
-    let script = reach(ParseGoal::Script);
-    script != u64::MAX && reach(ParseGoal::Module) > script
+    match parse(ParseGoal::Script) {
+        Ok(tree) => redeclares_commonjs_parameter(&tree.body),
+        Err(error)
+            if matches!(
+                error.code,
+                ParseErrorCode::BudgetExceeded | ParseErrorCode::SourceTooLarge
+            ) =>
+        {
+            false
+        }
+        Err(error) => {
+            let script = error.span.map_or(0, |span| span.start_offset);
+            match parse(ParseGoal::Module) {
+                Ok(_) => true,
+                Err(error) => error.span.is_some_and(|span| span.start_offset > script),
+            }
+        }
+    }
 }
 
 /// The `"type"` of the package a file belongs to (bd-9vouw.419): the nearest
@@ -1513,6 +1582,55 @@ mod tests {
                 .iter()
                 .any(|note| { note.contains("top-level require()") && note.contains("index.cjs") })
         );
+    }
+
+    #[test]
+    fn commonjs_parameter_declarations_decide_the_untyped_goal_bd_9vouw_541() {
+        let root = tempfile::tempdir().expect("package root").keep();
+        std::fs::write(root.join("package.json"), "{}").expect("untyped package");
+        let input = root.join("main.js");
+        for (source, module) in [
+            ("let require;", true),
+            ("class module {}", true),
+            ("const x = 1, exports = 2;", true),
+            ("const { value: __filename } = obj;", true),
+            ("let [__dirname = 'here'] = [];", true),
+            ("const [...exports] = [];", true),
+            (r"let m\u006fdule;", true),
+            ("var module = 1;", false),
+            ("function require() {}", false),
+            ("{ let exports; }", false),
+            ("for (let module = 0; module < 1; module++) {}", false),
+            ("const { require: local } = obj;", false),
+            ("const note = 'let require'; /* class module {} */", false),
+            ("const f = function () { let __filename; };", false),
+        ] {
+            std::fs::write(&input, source).expect("entry");
+            let expected = if module {
+                (ParseGoal::Module, false)
+            } else {
+                (ParseGoal::Script, true)
+            };
+            assert_eq!(
+                goal_of_file(&input, &ParserOptions::for_programs()),
+                expected,
+                "{source}"
+            );
+        }
+    }
+
+    #[test]
+    fn commonjs_exports_do_not_force_a_detection_parse_bd_9vouw_541() {
+        assert!(!needs_syntax_probe("module.exports = 42;"));
+        assert!(!needs_syntax_probe(
+            "const path = require('path'); module.exports = path;"
+        ));
+        assert!(!needs_syntax_probe(
+            "const keys = Object.keys(exports); exports[keys[0]]();"
+        ));
+        assert!(needs_syntax_probe("module.exports = 42; export {};"));
+        assert!(needs_syntax_probe("const {...exports} = source;"));
+        assert!(needs_syntax_probe("let [exports] = source;"));
     }
 
     /// bd-4yyhl: without a goal each file is read as `run` reads it, so one

@@ -83,6 +83,90 @@ struct JsonCopyPlan {
     bytes: u64,
 }
 
+impl JsonCopyPlan {
+    // Copy the fields before growing the destination. Only owned data can
+    // cross that boundary, even when both slots are in the same vector.
+    #[inline]
+    fn prepare(&self, slot: &HeapSlot) -> Option<impl FnOnce() -> HeapSlot + use<>> {
+        let obj = &slot.object;
+        let fields = obj
+            .properties
+            .copy_json_fields(self.source.clone(), self.first)?;
+        let prototype = obj.prototype;
+        let array = obj.is_array;
+        let len = obj.cached_dense_length;
+        let shape = slot.shape_id.get();
+        let size = slot.measured_bytes.get();
+        Some(move || {
+            let mut copy = HeapObject::new_plain(fields, prototype, None, array);
+            copy.cached_dense_length = len;
+            HeapSlot::plain(copy, shape, size)
+        })
+    }
+}
+
+enum CopyStop {
+    Cancelled,
+    Field,
+}
+
+impl Heap {
+    /// The caller has copied the first row and opened the destination chunk.
+    /// Extend only to the nearer chunk boundary. A shared tail needs the
+    /// single-row path because growth can move the source. A swept chunk
+    /// can have holes before the run, but admission checked every ID in it.
+    fn extend_json_copy(
+        &mut self,
+        plan: &JsonCopyPlan,
+        index: usize,
+        token: Option<&CancellationToken>,
+    ) -> Result<(), CopyStop> {
+        let src = index / HEAP_CHUNK_SLOTS;
+        let dst = self.len / HEAP_CHUNK_SLOTS;
+        let offset = self.len % HEAP_CHUNK_SLOTS;
+        if offset == 0 || src >= dst || index >= plan.source.end as usize {
+            return Ok(());
+        }
+        let start = index % HEAP_CHUNK_SLOTS;
+        let count = (plan.source.end as usize - index).min(HEAP_CHUNK_SLOTS - start.max(offset));
+        let (old, tail) = self.chunks.split_at_mut(dst);
+        let from = old[src].as_ref().ok_or(CopyStop::Field)?;
+        let row = from.position(start);
+        if from.position(start + count - 1) != row + count - 1 {
+            return Err(CopyStop::Field);
+        }
+        let rows = from.slots.get(row..row + count).ok_or(CopyStop::Field)?;
+        let to = tail[0].as_mut().expect("resident allocation tail");
+        let before = to.slots.len();
+        to.slots.reserve(count);
+        let mut bytes = 0u64;
+        let mut result = Ok(());
+        for slot in rows {
+            if token.is_some_and(CancellationToken::is_cancelled) {
+                result = Err(CopyStop::Cancelled);
+                break;
+            }
+            let Some(make) = plan.prepare(slot) else {
+                result = Err(CopyStop::Field);
+                break;
+            };
+            bytes = bytes.saturating_add(slot.measured_bytes.get());
+            to.slots.push(make());
+        }
+        // Account the exact completed prefix even on interruption, so the
+        // ordinary rollback can pop it and release every byte and ID.
+        if !to.positions.is_empty() {
+            to.positions.extend(before as u16..to.slots.len() as u16);
+        }
+        let appended = to.slots.len() - before;
+        self.len += appended;
+        self.live += appended;
+        let total = self.measured_bytes.get_mut();
+        *total = total.saturating_add(bytes);
+        result
+    }
+}
+
 /// Only a completed guarded copy proves the entire fresh storage layout.
 /// A watched lookup can still fall back to ordinary parsing.
 pub(super) enum ParseWork {
@@ -523,46 +607,44 @@ impl InterpreterCore {
                 }
             }
         });
-        let JsonCopyPlan {
-            source,
-            first,
-            bytes,
-        } = plan.ok()?;
-        let count = source.end - source.start;
+        let plan = plan.ok()?;
+        let first = plan.first;
+        let bytes = plan.bytes;
+        let count = plan.source.end - plan.source.start;
         let copied_bytes = bytes - self.estimated_memory_bytes;
-        for index in slots {
-            if self
-                .config
-                .cancellation_token
-                .as_ref()
-                .is_some_and(CancellationToken::is_cancelled)
-            {
+        let token = self.config.cancellation_token.clone();
+        let mut index = *slots.start();
+        while index <= *slots.end() {
+            if token.as_ref().is_some_and(CancellationToken::is_cancelled) {
                 JsonParseProbe::record(|probe| probe.interrupted_copies += 1);
                 return Some(Err(InterpreterError::Cancelled));
             }
-            let Some(make_slot) = self.heap.slot(index).and_then(|slot| {
-                let obj = &slot.object;
-                let fields = obj.properties.copy_json_fields(source.clone(), first)?;
-                let prototype = obj.prototype;
-                let array = obj.is_array;
-                let len = obj.cached_dense_length;
-                let shape = slot.shape_id.get();
-                let size = slot.measured_bytes.get();
-                // Grow the destination before building the full heap row.
-                // Only the copied fields cross the allocation boundary.
-                Some(move || {
-                    let mut copy = HeapObject::new_plain(fields, prototype, None, array);
-                    copy.cached_dense_length = len;
-                    HeapSlot::plain(copy, shape, size)
-                })
-            }) else {
+            let result = if let Some(make) = self.heap.slot(index).and_then(|s| plan.prepare(s)) {
+                let before = self.heap.len();
+                let result = self.mutate_heap(|heap| {
+                    heap.push_slot_with(make);
+                    heap.extend_json_copy(&plan, index + 1, token.as_ref())
+                });
+                let appended = self.heap.len() - before;
+                // mutate_heap advanced the epoch once. No lazy seed or guest
+                // operation can intervene between these admitted allocations.
+                self.seed_epoch = self.seed_epoch.wrapping_add(appended as u64 - 1);
+                index += appended;
+                result
+            } else {
+                Err(CopyStop::Field)
+            };
+            if let Err(stop) = result {
+                if matches!(stop, CopyStop::Cancelled) {
+                    JsonParseProbe::record(|probe| probe.interrupted_copies += 1);
+                    return Some(Err(InterpreterError::Cancelled));
+                }
                 // Defensive refusal of an unexpected carrier or external ID.
                 // No work has been charged and no guest can see this suffix.
                 self.rollback_heap_to_len(first as usize);
                 JsonParseProbe::record(|probe| probe.field_misses += 1);
                 return None;
-            };
-            self.mutate_heap(|heap| heap.push_slot_with(make_slot));
+            }
         }
         self.estimated_memory_bytes = bytes;
         let before = self.instructions_executed;
@@ -1401,6 +1483,62 @@ mod tests {
     fn parse(core: &mut InterpreterCore, input: Value) -> Result<Value, InterpreterError> {
         core.seed_register(0, input)?;
         core.dispatch_builtin_hostcall("builtin:JsonParse", RegRange { start: 0, count: 1 }, None)
+    }
+
+    #[test]
+    fn json_chunk_copy_handles_packed_holes_and_rolls_back_a_late_external_edge() {
+        let n = HEAP_CHUNK_SLOTS;
+        for external in [false, true] {
+            let mut heap = Heap::new();
+            for _ in 0..n + 16 {
+                heap.push_plain_empty(None, None, false, 1);
+            }
+            heap.sweep(|id| id != 3 && id != n + 4, |_, _| {});
+            for (slot, target) in [(23, 24), (25, if external { 7 } else { 23 })] {
+                heap.get_mut(slot)
+                    .unwrap()
+                    .properties
+                    .insert_index(0, Value::Object(ObjectId(target)));
+            }
+            let first = heap.len();
+            let live = heap.live_len();
+            let bytes = heap.estimated_bytes();
+            let plan = JsonCopyPlan {
+                source: 22..26,
+                first: first as u32,
+                bytes,
+            };
+            let make = plan.prepare(heap.slot(22).unwrap()).unwrap();
+            heap.push_slot_with(make);
+            let token = CancellationToken::new();
+            token.cancel();
+            assert!(matches!(
+                heap.extend_json_copy(&plan, 23, Some(&token)),
+                Err(CopyStop::Cancelled)
+            ));
+            assert_eq!(heap.len(), first + 1);
+            let result = heap.extend_json_copy(&plan, 23, None);
+            if external {
+                assert!(matches!(result, Err(CopyStop::Field)));
+                assert_eq!(heap.len(), first + 3);
+            } else {
+                assert!(result.is_ok());
+                assert_eq!(heap.len(), first + 4);
+                assert_eq!(
+                    heap[first + 3].properties.get_index_value(0),
+                    Some(Value::Object(ObjectId(plan.first + 1)))
+                );
+            }
+            assert_eq!(heap.live_len(), live + heap.len() - first);
+            assert_eq!(
+                heap[first + 1].properties.get_index_value(0),
+                Some(Value::Object(ObjectId(plan.first + 2)))
+            );
+            heap.truncate(first);
+            assert_eq!(heap.live_len(), live);
+            assert_eq!(heap.estimated_bytes(), bytes);
+            assert!(heap.is_reclaimed(3) && heap.is_reclaimed(n + 4));
+        }
     }
 
     #[test]

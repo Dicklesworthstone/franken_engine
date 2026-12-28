@@ -90,6 +90,37 @@ fn missing(specifier: &str, paths: &[&str]) -> String {
     )
 }
 
+#[test]
+fn commonjs_entry_id_is_dot_and_supplies_the_missing_filename() {
+    let root = persistent_module_root();
+    let app = root.join("app.cjs").display().to_string();
+    let leaf = root.join("leaf.cjs").display().to_string();
+    std::fs::write(
+        root.join("leaf.cjs"),
+        "module.exports = [module.id, module.filename, module.parent.id, require.main === module.parent];",
+    )
+    .expect("leaf");
+    check_entry(
+        &root,
+        r#"const child = require('./leaf.cjs');
+console.log([module.id, require.main.id, module.parent === null, module.filename, child].join('|'));
+module.filename = '';
+function miss() {
+  try { require('missing-pkg-4dt0r'); } catch (e) {
+    console.log(Object.keys(e).join(',') + ' ' + e.code + ' ' + e.message + ' | ' + e.requireStack.join(','));
+  }
+}
+miss();
+module.id = 'custom';
+miss();"#,
+        &[
+            format!(".|.|true|{app}|{leaf},{leaf},.,true"),
+            missing("missing-pkg-4dt0r", &["."]),
+            missing("missing-pkg-4dt0r", &["custom"]),
+        ],
+    );
+}
+
 // Node 22 and 26 keep the first loader of a cached module even when a
 // different wrapper calls its require after evaluation has finished.
 #[test]

@@ -14448,7 +14448,19 @@ impl InterpreterCore {
                 )),
         )?;
         let (filename_value, dirname_value) = self.cjs_filename_dirname(Some(module_specifier));
-        self.set_object_property(module_object, "id".to_string(), filename_value.clone())?;
+        // A wrapper imported by ESM can also have no CommonJS parent.
+        // Only the actual main module gets Node's "." id and null parent.
+        let (id, parent) = if self.config.commonjs_entry
+            && self.entry_module_specifier.as_deref() == Some(module_specifier)
+        {
+            (Value::str("."), Value::Null)
+        } else {
+            (
+                filename_value.clone(),
+                parent_module_object.map_or(Value::Undefined, Value::Object),
+            )
+        };
+        self.set_object_property(module_object, "id".to_string(), id)?;
         self.set_object_property(
             module_object,
             "filename".to_string(),
@@ -14458,7 +14470,7 @@ impl InterpreterCore {
         self.set_host_slots(
             module_object,
             HostObjectSlots::CommonJsParent {
-                value: parent_module_object.map_or(Value::Null, Value::Object),
+                value: parent,
                 label: Label::Public,
             },
         )?;

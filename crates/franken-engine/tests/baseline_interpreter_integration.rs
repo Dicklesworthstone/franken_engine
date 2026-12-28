@@ -10972,8 +10972,8 @@ fn cjs_module_parent_tracks_require_chain() {
 }
 
 #[test]
-fn cjs_entry_module_parent_is_null() {
-    let root = temp_module_dir("cjs_entry_parent_null");
+fn cjs_module_imported_from_esm_has_undefined_parent() {
+    let root = temp_module_dir("cjs_esm_import_parent");
     fs::create_dir_all(&root).expect("create module root");
     let child_path = root.join("child.cjs");
     fs::write(&child_path, "module.exports = module;").expect("write child module");
@@ -11029,9 +11029,9 @@ fn cjs_entry_module_parent_is_null() {
     config.granted_capabilities = capabilities_with([RuntimeCapability::ModuleLoad]);
     let lane = QuickJsLane::with_config(config);
     let result = lane
-        .execute(&module, "module-cjs-parent-null-trace")
+        .execute(&module, "module-cjs-esm-parent-trace")
         .expect("execute");
-    assert_eq!(result.value, Value::Null);
+    assert_eq!(result.value, Value::Undefined);
 }
 
 #[test]

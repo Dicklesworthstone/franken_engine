@@ -9296,9 +9296,9 @@ impl ExecutionOrchestrator {
         (visited == n).then(|| TropicalWeight::finite(dearest))
     }
 
-    /// Canonical IR3 mnemonic, shared with the shadow-mode specialization
-    /// discovery lane (bd-fqlfw.9.1) so op-family attribution cannot drift
-    /// from the schedule-cost model.
+    /// Shadow discovery groups instructions by mnemonic. The scheduler
+    /// comparison in tests also builds named nodes for the reference graph.
+    #[cfg(any(test, feature = "governance-surfaces"))]
     pub(crate) fn instruction_mnemonic(instr: &crate::ir_contract::Ir3Instruction) -> &'static str {
         match instr {
             crate::ir_contract::Ir3Instruction::LoadInt { .. } => "load_int",

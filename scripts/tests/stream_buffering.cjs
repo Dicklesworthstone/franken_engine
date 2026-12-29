@@ -375,6 +375,21 @@ function checkQueue(stream) {
   assert.deepEqual(r.all(), identities);
   const view = r.all(); view[0] = null;
   assert.equal(r.first(), identities[0]);
+  // Extending a full, unwrapped queue should not read its retained slots.
+  // Observe the array through several doublings, then verify every identity.
+  const forward = queueOf(stream);
+  for (let i = 0; i < 8; i++) forward.push(identities[i]);
+  let retainedReads = 0;
+  forward.chunks = new Proxy(forward.chunks, {
+    get(target, key, receiver) {
+      if (typeof key === 'string' && /^\d+$/.test(key)) retainedReads++;
+      return Reflect.get(target, key, receiver);
+    },
+  });
+  for (let i = 8; i < identities.length; i++) forward.push(identities[i]);
+  assert.equal(retainedReads, 0, 'contiguous growth copied retained chunks');
+  for (const value of identities) assert.equal(forward.shift(), value);
+  assert.deepEqual(forward.chunks, []);
   // Count numeric array traffic, not elapsed time. Prepending/draining N
   // items must do O(N) work including all geometric-growth copies. This
   // fails the old Array.unshift path without a machine-dependent timing cap.
@@ -690,6 +705,50 @@ async function byteRelayTrace(io) {
   return events;
 }
 
+async function decodedRelay(stream, depth) {
+  const sources = [];
+  const events = [];
+  const frames = [];
+  for (let i = 0; i < depth; i++) {
+    const source = new stream.Readable({ encoding: 'utf8', read() {} });
+    sources.push(source);
+    source.on('data', chunk => {
+      events.push([i, chunk, source.readableLength]);
+      frames.push(new Error().stack.split('\n').length - 1);
+      if (i + 1 < depth) sources[i + 1].push(chunk);
+    });
+  }
+  await tick();
+  const previous = Error.stackTraceLimit;
+  try {
+    Error.stackTraceLimit = 100;
+    sources[0].push(Buffer.from([0xcf]));
+    assert.equal(events.length, 0, 'partial character escaped the decoder');
+    sources[0].push(new Uint8Array([0x80]));
+    assert.equal(events.length, depth, 'relay must finish before push returns');
+    sources[0].push('!');
+    assert.equal(events.length, depth * 2);
+  } finally {
+    Error.stackTraceLimit = previous;
+    for (const source of sources) source.destroy();
+  }
+  await tick();
+  return { events, frames };
+}
+
+async function checkDecodedRelay(stream) {
+  const depth = 8;
+  const reference = await decodedRelay(nativeStream, depth);
+  const { events, frames } = await decodedRelay(stream, depth);
+  assert.deepEqual(events, reference.events);
+  // Only push, emit and the listener should remain live per synchronous hop.
+  for (let i = 0; i < frames.length; i++) {
+    if (i % depth === 0) continue;
+    const growth = frames[i] - frames[i - 1];
+    assert(growth > 0 && growth <= 3, `decoded relay added ${growth} frames`);
+  }
+}
+
 async function nestedFinalization(stream, depth) {
   const chain = [];
   const events = [];
@@ -801,6 +860,7 @@ async function sourceTests(filename) {
   await tick();
   const writable = await checkWritable(stream);
   assert.deepEqual(await byteRelayTrace(stream), await byteRelayTrace(nativeStream));
+  await checkDecodedRelay(stream);
   await checkNestedFinalization(stream);
   await checkWriteCompletions(filename);
   return { queue, readableModes: modes, fixtureOutputs, writable, bufferLimits };

@@ -539,6 +539,12 @@
     return rest;
   }
   function growBufferList(list, old) {
+    // A full ring with its head at zero is already in FIFO order. Extend
+    // its capacity without visiting every retained chunk on each doubling.
+    if (old.length && list.index === 0) {
+      old.length *= 2;
+      return old;
+    }
     const chunks = new Array(old.length === 0 ? 8 : old.length * 2);
     if (old.length === 0) {
       chunks[0] = list.single;
@@ -757,6 +763,9 @@
   Readable.prototype.destroy = destroy;
   Readable.prototype._undestroy = undestroy;
   Readable.prototype._destroy = function (error, callback) { callback(error); };
+  function canPushMore(state) {
+    return !state.ended && (state.length < state.highWaterMark || state.length === 0);
+  }
   Readable.prototype.push = function (chunk, encoding) {
     const state = this._readableState;
     if (chunk === null) {
@@ -764,130 +773,101 @@
       onEofChunk(this, state);
       return false;
     }
-    if (state.objectMode && !state.ended && !state.destroyed && !state.errored && !state.decoder) {
-      state.reading = false;
-      if (state.flowing && state.length === 0 && !state.sync && this.listenerCount('data') > 0) {
-        if (state.multiAwaitDrain) {
-          state.awaitDrainWriters.clear();
-        } else {
-          state.awaitDrainWriters = null;
-        }
-        state.dataEmitted = true;
-        this.emit('data', chunk);
-      } else {
-        state.length += 1;
-        state.buffer.push(chunk);
-        if (state.needReadable) {
-          state.needReadable = false;
-          if (!state.emittedReadable) {
-            state.emittedReadable = true;
-            __franken_stream_next_tick(emitReadableNT, this);
-          }
-        }
-      }
-      if (!state.readingMore && state.constructed) {
-        state.readingMore = true;
-        __franken_stream_next_tick(maybeReadMoreNT, this, state);
-      }
-      return !state.ended && (state.length < state.highWaterMark || state.length === 0);
-    }
-    // Buffers already have their final representation. Avoid another frame
-    // when an adapter pushes synchronously into a flowing byte stream.
-    if (state.flowing && !state.objectMode && !state.decoder && !state.ended && !state.destroyed && !state.errored
-        && streamIsView(chunk) && streamIsBuffer(chunk)) {
-      const hasData = chunk.length > 0;
-      state.reading = false;
-      if (hasData) addChunk(this, state, chunk, false);
-      else maybeReadMore(this, state);
-      return !state.ended && (state.length < state.highWaterMark || state.length === 0);
-    }
-    return readableAddChunk(this, chunk, encoding, false);
-  };
-  Readable.prototype.unshift = function (chunk, encoding) {
-    return readableAddChunk(this, chunk, encoding, true);
-  };
-  function readableAddChunk(stream, chunk, encoding, addToFront) {
-    const state = stream._readableState;
-    let error;
+    // Keep forward delivery in this frame. A flowing listener can immediately
+    // push into the next stage, so each extra call here costs a frame per hop.
     if (!state.objectMode) {
       if (typeof chunk === 'string') {
         encoding = encoding || state.defaultEncoding;
         if (state.encoding !== encoding) {
-          if (addToFront && state.encoding) {
-            chunk = Buffer.from(chunk, encoding).toString(state.encoding);
-          } else {
-            chunk = Buffer.from(chunk, encoding);
-            encoding = '';
-          }
+          chunk = Buffer.from(chunk, encoding);
+          encoding = '';
         }
       } else if (streamIsView(chunk)) {
-        if (addToFront) {
-          // A prepend takes its own view, even when given a Buffer.
-          chunk = streamApply(streamBufferFrom, streamBuffer,
-            [chunk.buffer, chunk.byteOffset, chunk.byteLength]);
-        } else if (!streamIsBuffer(chunk)) chunk = toBuffer(chunk);
+        if (!streamIsBuffer(chunk)) chunk = toBuffer(chunk);
         encoding = '';
-      } else if (chunk != null) {
-        error = errors.invalidChunk(chunk);
+      } else if (chunk !== undefined) {
+        errorOrDestroy(this, errors.invalidChunk(chunk));
+        return canPushMore(state);
       }
-    }
-    if (error) {
-      errorOrDestroy(stream, error);
-    } else if (chunk === null) {
-      state.reading = false;
-      onEofChunk(stream, state);
-    } else if (state.objectMode || (chunk && chunk.length > 0)) {
-      if (addToFront) {
-        if (state.endEmitted) {
-          errorOrDestroy(stream, errors.unshiftAfterEnd());
-        } else if (state.destroyed || state.errored) {
-          return false;
-        } else {
-          addChunk(stream, state, chunk, true);
-        }
-      } else if (state.ended) {
-        errorOrDestroy(stream, errors.pushAfterEof());
-      } else if (state.destroyed || state.errored) {
-        return false;
-      } else {
+      if (!chunk || !(chunk.length > 0)) {
         state.reading = false;
-        if (state.decoder && !encoding) {
-          chunk = state.decoder.write(chunk);
-          if (state.objectMode || chunk.length !== 0) {
-            addChunk(stream, state, chunk, false);
-          } else {
-            maybeReadMore(stream, state);
-          }
-        } else {
-          addChunk(stream, state, chunk, false);
-        }
+        maybeReadMore(this, state);
+        return canPushMore(state);
       }
-    } else if (!addToFront) {
-      state.reading = false;
-      maybeReadMore(stream, state);
     }
-    return !state.ended && (state.length < state.highWaterMark || state.length === 0);
-  }
-  function addChunk(stream, state, chunk, addToFront) {
-    if (state.flowing && state.length === 0 && !state.sync && stream.listenerCount('data') > 0) {
-      if (state.multiAwaitDrain) {
-        state.awaitDrainWriters.clear();
-      } else {
-        state.awaitDrainWriters = null;
+    if (state.ended) {
+      errorOrDestroy(this, errors.pushAfterEof());
+      return canPushMore(state);
+    }
+    if (state.destroyed || state.errored) return false;
+    state.reading = false;
+    if (state.decoder && !encoding) {
+      chunk = state.decoder.write(chunk);
+      if (!state.objectMode && chunk.length === 0) {
+        // The decoder needs more bytes before it can emit a character.
+        maybeReadMore(this, state);
+        return canPushMore(state);
       }
+    }
+    if (state.flowing && state.length === 0 && !state.sync && this.listenerCount('data') > 0) {
+      if (state.multiAwaitDrain) state.awaitDrainWriters.clear();
+      else state.awaitDrainWriters = null;
       state.dataEmitted = true;
-      stream.emit('data', chunk);
+      this.emit('data', chunk);
     } else {
       state.length += state.objectMode ? 1 : chunk.length;
-      if (addToFront) {
-        state.buffer.unshift(chunk);
-      } else {
-        state.buffer.push(chunk);
-      }
-      if (state.needReadable) emitReadable(stream);
+      state.buffer.push(chunk);
+      if (state.needReadable) emitReadable(this);
     }
-    maybeReadMore(stream, state);
-  }
+    if (!state.readingMore && state.constructed) {
+      state.readingMore = true;
+      __franken_stream_next_tick(maybeReadMoreNT, this, state);
+    }
+    return !state.ended && (state.length < state.highWaterMark || state.length === 0);
+  };
+  Readable.prototype.unshift = function (chunk, encoding) {
+    const state = this._readableState;
+    if (chunk === null) {
+      state.reading = false;
+      onEofChunk(this, state);
+      return canPushMore(state);
+    }
+    if (!state.objectMode) {
+      if (typeof chunk === 'string') {
+        encoding = encoding || state.defaultEncoding;
+        if (state.encoding !== encoding) {
+          chunk = state.encoding ? Buffer.from(chunk, encoding).toString(state.encoding)
+            : Buffer.from(chunk, encoding);
+        }
+      } else if (streamIsView(chunk)) {
+        // A prepend takes its own view, even when given a Buffer.
+        chunk = streamApply(streamBufferFrom, streamBuffer,
+          [chunk.buffer, chunk.byteOffset, chunk.byteLength]);
+      } else if (chunk !== undefined) {
+        errorOrDestroy(this, errors.invalidChunk(chunk));
+        return canPushMore(state);
+      }
+    }
+    if (state.objectMode || (chunk && chunk.length > 0)) {
+      if (state.endEmitted) {
+        errorOrDestroy(this, errors.unshiftAfterEnd());
+        return canPushMore(state);
+      }
+      if (state.destroyed || state.errored) return false;
+      if (state.flowing && state.length === 0 && !state.sync && this.listenerCount('data') > 0) {
+        if (state.multiAwaitDrain) state.awaitDrainWriters.clear();
+        else state.awaitDrainWriters = null;
+        state.dataEmitted = true;
+        this.emit('data', chunk);
+      } else {
+        state.length += state.objectMode ? 1 : chunk.length;
+        state.buffer.unshift(chunk);
+        if (state.needReadable) emitReadable(this);
+      }
+      maybeReadMore(this, state);
+    }
+    return canPushMore(state);
+  };
   Readable.prototype.isPaused = function () {
     const state = this._readableState;
     return state.paused === true || state.flowing === false;

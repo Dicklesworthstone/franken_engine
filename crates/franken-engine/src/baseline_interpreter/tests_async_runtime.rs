@@ -5163,6 +5163,103 @@ fn cached_commonjs_load_keeps_its_format_and_source_identity() {
 }
 
 #[test]
+fn installed_module_labels_follow_the_frozen_graph_bd_x1sch() {
+    use crate::module_resolver::{AllowAllPolicy, DeterministicModuleResolver, ModuleDefinition};
+
+    let entry = "/app/main.mjs";
+    let child = "/app/math.mjs";
+    let mut registry = DeterministicModuleResolver::new("/app");
+    for (id, syntax, source) in [
+        (entry, ModuleSyntax::EsModule, "import './math.mjs';"),
+        (child, ModuleSyntax::EsModule, "export const n = 7;"),
+        ("/app/lib.cjs", ModuleSyntax::CommonJs, "exports.n = 7;"),
+        ("/app/data.json", ModuleSyntax::Json, r#"{"n":7}"#),
+    ] {
+        registry
+            .register_workspace_module(id, ModuleDefinition::new(syntax, source))
+            .unwrap();
+    }
+    let resolver = ExecutionModuleResolver::new(entry, Arc::new(registry), Arc::new(AllowAllPolicy));
+    let frozen = resolver.clone().with_frozen_program_code(BTreeSet::from([
+        child.to_owned(),
+        "/app/lib.cjs".to_owned(),
+        "/app/data.json".to_owned(),
+    ]));
+    let mut module = test_module_with_functions(
+        vec![
+            Ir3Instruction::LoadStr { dst: 0, pool_index: 0 },
+            Ir3Instruction::ImportModule {
+                specifier: 0,
+                dst: 1,
+                import_attributes: ImportAttributes::default(),
+            },
+            Ir3Instruction::Halt,
+        ],
+        Vec::new(),
+    );
+    module.header.source_label = entry.to_owned();
+    module.constant_pool = vec![JsString::from("./math.mjs")];
+    for (installed, extra, floor) in [
+        (resolver.clone(), None, Label::Internal),
+        (
+            resolver.with_frozen_program_code(BTreeSet::from(["./math.mjs".to_owned()])),
+            None,
+            Label::Internal,
+        ),
+        (frozen.clone(), None, Label::Public),
+        (frozen.clone(), Some(RuntimeCapability::FsWrite), Label::Internal),
+        (frozen, Some(RuntimeCapability::ProcessSpawn), Label::Internal),
+    ] {
+        let mut core = test_interpreter();
+        core.config.granted_capabilities.extend([
+            RuntimeCapability::ModuleLoad,
+            RuntimeCapability::Builtin,
+        ]);
+        core.config.granted_capabilities.extend(extra);
+        core.module_resolver = Some(InstalledModuleResolver {
+            resolver: installed,
+            entry_hash: ContentHash::compute(b"import './math.mjs';"),
+            context: ResolutionContext::new("graph", "labels", "frozen"),
+        });
+        core.execute(&module).expect("static import");
+        assert_eq!(core.get_register_label(1).unwrap(), &floor);
+        let mut origin = LoadedFrom::Host;
+        let namespace = core
+            .dynamic_import_namespace(
+                &module,
+                "./math.mjs",
+                &ImportAttributes::default(),
+                &mut origin,
+            )
+            .expect("cached dynamic import");
+        assert_eq!(namespace, core.read_reg(1).unwrap());
+        assert_eq!(InterpreterCore::module_load_label("module_load", origin, &Label::Public), floor);
+        for (request, selected, expected) in [
+            ("./lib.cjs", Label::Public, floor.clone()),
+            ("./lib.cjs", Label::Secret, Label::Secret),
+            ("./data.json", Label::Public, Label::Internal),
+        ] {
+            core.clear_pending_hostcall_result_label();
+            core.write_reg_with_label(0, Value::str(request), selected).unwrap();
+            core.dispatch_builtin_function(
+                &module,
+                &BuiltinFunction::require(entry.to_owned()),
+                RegRange { start: 0, count: 1 },
+                None,
+                None,
+            )
+            .expect("first-class require");
+            assert_eq!(core.take_pending_hostcall_result_label(), Some(expected), "{request}");
+        }
+        core.config.granted_capabilities.remove(&RuntimeCapability::ModuleLoad);
+        assert!(matches!(
+            core.dynamic_import_namespace(&module, "./math.mjs", &ImportAttributes::default(), &mut origin),
+            Err(InterpreterError::CapabilityDenied { .. })
+        ));
+    }
+}
+
+#[test]
 fn module_load_paths_apply_source_floor_bd_z1peg() {
     let temp = tempfile::tempdir().expect("module source root");
     let entry = temp.path().join("entry.mjs");

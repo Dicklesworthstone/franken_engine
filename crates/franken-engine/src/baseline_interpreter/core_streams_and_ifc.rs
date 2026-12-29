@@ -14637,6 +14637,31 @@ impl InterpreterCore {
         }
     }
 
+    /// Only the embedding host can designate a frozen program graph. In
+    /// particular a workspace path, even one ending in .js, proves nothing
+    /// about a live resolver. Keep the host floor for writable executions.
+    pub(super) fn module_source_origin(
+        &self,
+        resolved: &str,
+        delivered: Option<&SharedResolvedModule>,
+    ) -> LoadedFrom {
+        let Some(source) = delivered else {
+            return self.module_file_origin(resolved);
+        };
+        let granted = &self.config.granted_capabilities;
+        if !granted.contains(&RuntimeCapability::FsWrite)
+            && !granted.contains(&RuntimeCapability::ProcessSpawn)
+            && self
+                .module_resolver
+                .as_ref()
+                .is_some_and(|installed| installed.resolver.is_frozen_program_code(&source.record))
+        {
+            LoadedFrom::Program
+        } else {
+            LoadedFrom::Host
+        }
+    }
+
     pub(super) fn load_module_resolved(
         &mut self,
         module: &Ir3Module,
@@ -14673,11 +14698,6 @@ impl InterpreterCore {
             None => Path::new(resolved)
                 .extension()
                 .is_some_and(|extension| extension.eq_ignore_ascii_case("json")),
-        };
-        let origin = if delivered.is_some() {
-            LoadedFrom::Host
-        } else {
-            self.module_file_origin(resolved)
         };
         // `require('./.env')` runs data as a program. The error that this causes
         // quotes it, and it can assign globals, so the run takes the label.
@@ -14927,6 +14947,7 @@ impl InterpreterCore {
                     }
                 },
             };
+            let origin = self.module_source_origin(resolved, delivered.as_ref());
             return self.load_json_module(module, resolved, source.as_ref(), origin, import_bound);
         }
 
@@ -15655,9 +15676,8 @@ impl InterpreterCore {
                 }
             },
         };
-        if delivered.is_none() {
-            *loaded_from = self.module_file_origin(&resolved);
-        }
+        *loaded_from =
+            self.module_source_origin(&resolved, delivered.as_ref().map(|source| &source.module));
         self.load_module_resolved(
             module,
             &resolved,
@@ -16859,9 +16879,8 @@ impl InterpreterCore {
                 .extension()
                 .is_some_and(|extension| extension.eq_ignore_ascii_case("json")),
         };
-        if delivered.is_none() {
-            *loaded_from = self.module_file_origin(&resolved);
-        }
+        *loaded_from =
+            self.module_source_origin(&resolved, delivered.as_ref().map(|source| &source.module));
         let namespace = self.load_module_resolved(
             module,
             &resolved,

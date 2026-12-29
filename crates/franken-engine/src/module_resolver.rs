@@ -753,7 +753,7 @@ pub enum NativeBuiltinModule {
 pub(crate) enum LoadedFrom {
     /// Module bytes that the host delivered.
     Host,
-    /// A file that belongs to the program, as `module_file_origin` decides.
+    /// The program's own code, from disk or a frozen graph.
     Program,
     /// The engine. Whatever a program stores on the module object keeps its
     /// own property label.
@@ -2175,6 +2175,10 @@ pub struct DeliveredModuleReplayInputs {
     pub entry: ResolutionOutcome,
     pub policy: Option<CapabilityPolicyHook>,
     pub source_locations: BTreeMap<String, ModuleSourceLocation>,
+    /// The trusted embedder's frozen code identities. Older recordings made
+    /// no such assertion, so every delivered source keeps the host floor.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub frozen_program_code: BTreeSet<String>,
     pub records: BTreeMap<String, ModuleRecord>,
     pub events: Vec<ModuleReplayEvent>,
 }
@@ -2478,7 +2482,8 @@ impl DeliveredModuleReplayInputs {
             replay,
             policy.clone(),
         )
-        .with_source_locations(self.source_locations.clone());
+        .with_source_locations(self.source_locations.clone())
+        .with_frozen_program_code(self.frozen_program_code.clone());
         resolver.replay_cursor = Some(cursor);
         Ok((self.entry.clone(), Some(resolver)))
     }
@@ -3407,6 +3412,7 @@ pub struct ExecutionModuleResolver {
     resolver: Arc<dyn ModuleResolver + Send + Sync>,
     policy: Arc<dyn ModulePolicyHook + Send + Sync>,
     source_locations: Arc<BTreeMap<String, ModuleSourceLocation>>,
+    frozen_program_code: Arc<BTreeSet<String>>,
     frozen_policy: Option<CapabilityPolicyHook>,
     replay_cursor: Option<Arc<Mutex<ModuleReplayCursor>>>,
     // Installed separately by the trusted embedder. Neither the source
@@ -3480,6 +3486,7 @@ impl ExecutionModuleResolver {
             resolver,
             policy: Arc::new(policy.clone()),
             source_locations: Arc::default(),
+            frozen_program_code: Arc::default(),
             frozen_policy: Some(policy),
             replay_cursor: None,
             #[cfg(target_os = "linux")]
@@ -3520,6 +3527,8 @@ impl ExecutionModuleResolver {
             entry: &'a ResolutionOutcome,
             policy: &'a CapabilityPolicyHook,
             source_locations: &'a BTreeMap<String, ModuleSourceLocation>,
+            #[serde(skip_serializing_if = "BTreeSet::is_empty")]
+            frozen_program_code: &'a BTreeSet<String>,
             records: &'a BTreeMap<String, ModuleRecord>,
             events: &'a Vec<ModuleReplayEvent>,
         }
@@ -3528,6 +3537,7 @@ impl ExecutionModuleResolver {
                 entry,
                 policy,
                 source_locations: self.source_locations.as_ref(),
+                frozen_program_code: self.frozen_program_code.as_ref(),
                 records: &empty_records,
                 events: &empty_events,
             },
@@ -3543,6 +3553,7 @@ impl ExecutionModuleResolver {
             entry: entry.clone(),
             policy: Some(policy.clone()),
             source_locations: self.source_locations.as_ref().clone(),
+            frozen_program_code: self.frozen_program_code.as_ref().clone(),
             records: empty_records,
             events: empty_events,
         };
@@ -3569,6 +3580,7 @@ impl ExecutionModuleResolver {
             }),
             policy: Arc::clone(&self.policy),
             source_locations: Arc::clone(&self.source_locations),
+            frozen_program_code: Arc::clone(&self.frozen_program_code),
             frozen_policy: self.frozen_policy.clone(),
             replay_cursor: self.replay_cursor.clone(),
             #[cfg(target_os = "linux")]
@@ -3609,6 +3621,7 @@ impl ExecutionModuleResolver {
             resolver,
             policy,
             source_locations: Arc::default(),
+            frozen_program_code: Arc::default(),
             frozen_policy: None,
             replay_cursor: None,
             #[cfg(target_os = "linux")]
@@ -3648,6 +3661,27 @@ impl ExecutionModuleResolver {
         self.source_locations.get(id)
     }
 
+    /// Attest that the listed workspace record IDs are the program's own
+    /// public code, captured immutably before execution. Only a trusted
+    /// embedder with a closed graph may make this assertion. Never derive it
+    /// from guest requests, filenames or a live source provider.
+    ///
+    /// Omitted records, data modules and ordinary installations retain their
+    /// host label. Resolution, authorization and content checks still run.
+    pub fn with_frozen_program_code(mut self, ids: BTreeSet<String>) -> Self {
+        self.frozen_program_code = Arc::new(ids);
+        self
+    }
+
+    pub(crate) fn is_frozen_program_code(&self, record: &ModuleRecord) -> bool {
+        record.provenance.kind == ModuleSourceKind::Workspace
+            && matches!(
+                record.syntax,
+                ModuleSyntax::CommonJs | ModuleSyntax::EsModule
+            )
+            && self.frozen_program_code.contains(&record.id)
+    }
+
     pub fn entry_referrer(&self) -> &str {
         &self.entry_referrer
     }
@@ -3665,6 +3699,7 @@ impl ExecutionModuleResolver {
             resolver: wrap(Arc::clone(&self.resolver)),
             policy: Arc::clone(&self.policy),
             source_locations: Arc::clone(&self.source_locations),
+            frozen_program_code: Arc::clone(&self.frozen_program_code),
             frozen_policy: self.frozen_policy.clone(),
             replay_cursor: self.replay_cursor.clone(),
             #[cfg(target_os = "linux")]

@@ -1360,6 +1360,59 @@ fn check_imported_loop_context(owner: &Ir3Module, on_demand: bool) {
 }
 
 #[test]
+fn frozen_program_calls_reach_the_compact_executor_bd_x1sch() {
+    use crate::module_resolver::{AllowAllPolicy, DeterministicModuleResolver, ModuleDefinition};
+
+    let source = "const math = require('./math.cjs');
+        let sum = 0;
+        for (let i = 0; i < 512; i++) sum = math.add(sum, i);
+        console.log(sum);";
+    let entry = "/compact/entry.js";
+    let path = "/compact/math.cjs";
+    let module = lower_entry(source, ParseGoal::Script, true);
+    let plan = CompactTier1Program::compile(&module).unwrap();
+    let mut registry = DeterministicModuleResolver::new("/compact");
+    for (id, text) in [
+        (entry, source),
+        (path, "exports.add = function(a, b) { return a + b; };"),
+    ] {
+        registry
+            .register_workspace_module(id, ModuleDefinition::new(ModuleSyntax::CommonJs, text))
+            .unwrap();
+    }
+    let resolver = ExecutionModuleResolver::new(entry, Arc::new(registry), Arc::new(AllowAllPolicy));
+    for mut config in [test_quickjs_config(), test_v8_config()] {
+        config.commonjs_entry = true;
+        config.granted_capabilities.remove(&RuntimeCapability::FsWrite);
+        config.granted_capabilities.remove(&RuntimeCapability::ProcessSpawn);
+        let run = |resolver, plan| {
+            let mut core = InterpreterCore::new(config.clone(), "frozen-call");
+            core.module_resolver = Some(InstalledModuleResolver {
+                resolver,
+                entry_hash: ContentHash::compute(source.as_bytes()),
+                context: ResolutionContext::new("loop", "loop", "loop"),
+            });
+            core.execute_with_trace_handoff(&module, plan, TraceHandoff::RetainInCore)
+                .expect("cross-module loop")
+        };
+        let frozen = resolver.clone().with_frozen_program_code(BTreeSet::from([path.to_owned()]));
+        let reference = run(frozen.clone(), None);
+        let public = run(frozen, Some(&plan));
+        let host = run(resolver.clone(), Some(&plan));
+        assert_execution_semantics_equal(&public, &reference);
+        assert_eq!(public.console_output[0].message, "130816");
+        assert_eq!(host.console_output[0].message, "130816");
+        assert_eq!(host.instructions_executed, public.instructions_executed);
+        assert!(
+            public.tier_i_instructions_executed > host.tier_i_instructions_executed + 512,
+            "frozen {} vs host {}",
+            public.tier_i_instructions_executed,
+            host.tier_i_instructions_executed
+        );
+    }
+}
+
+#[test]
 fn synchronous_imports_run_their_own_loop_plan_with_reference_effects_and_limits() {
     use crate::module_resolver::{AllowAllPolicy, DeterministicModuleResolver, ModuleDefinition};
 

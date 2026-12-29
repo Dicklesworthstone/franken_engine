@@ -358,6 +358,7 @@ impl InterpreterCore {
                 *loaded_from = native.loaded_from();
                 return Ok(namespace);
             }
+            *loaded_from = self.module_source_origin(&resolved, Some(&delivered.module));
             return self.load_module_resolved(
                 module,
                 &resolved,

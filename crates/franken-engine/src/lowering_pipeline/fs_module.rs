@@ -161,6 +161,12 @@ fn member_targets_global_require(
         return false;
     }
     let resolved = if computed {
+        // The parser encodes obj.#x as a computed member with a hidden
+        // identifier. Its private slot cannot alias the string "require",
+        // even for #require. A public obj[key] still needs a known key.
+        if matches!(property, Expression::Identifier(name) if name.starts_with('#')) {
+            return false;
+        }
         super::super::well_formed_string_literal(property)
     } else {
         super::super::well_formed_static_name(property)

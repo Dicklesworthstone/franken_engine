@@ -1836,6 +1836,39 @@ mod tests {
     }
 
     #[test]
+    fn private_slots_do_not_replace_the_commonjs_loader_bd_2uo5e() {
+        let entry = |body: &str| {
+            let source = format!(
+                "class C {{ #require = 0; f(key) {{ {body} }} }}
+                 if (require.main === module) {{ module.exports = C; }}"
+            );
+            analyze_entry(&source, ParseGoal::Script)
+        };
+        for body in [
+            "this.#require = 1;",
+            "this.#require++;",
+            "this.#require = require('./dep');",
+        ] {
+            let report = entry(body);
+            assert_eq!(report.outcome(), CheckOutcome::Clean, "{body}: {report:?}");
+        }
+        for body in [
+            "this.#require++; this.require = null;",
+            "this.#require++; this[key] = null;",
+            "this[this.#require] = null;",
+            "this.#require = require.main.require('fs');",
+            "this.#require = require(key);",
+        ] {
+            let report = entry(body);
+            assert!(report.analyzable, "{body}: {report:?}");
+            assert_eq!(report.findings.len(), 1, "{body}: {report:?}");
+            let finding = &report.findings[0];
+            assert_eq!(finding.kind, CheckFindingKind::AmbientAuthorityViolation);
+            assert_eq!(finding.implied_capability, Some(RuntimeCapability::FsRead));
+        }
+    }
+
+    #[test]
     fn randomness_read_through_the_crypto_module_object_is_reported() {
         for (source, random) in [
             ("import c from 'crypto'; const f = c.randomUUID; f();", true),

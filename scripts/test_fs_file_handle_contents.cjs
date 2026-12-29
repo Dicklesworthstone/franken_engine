@@ -45,6 +45,7 @@ function fixture(hook = () => {}, globals = {}) {
     }
   };
   const context = { Buffer, Promise, Reflect: { apply: Reflect.apply }, Error, TypeError, RangeError,
+    __franken_util_inspect: (value, depth, options) => require('node:util').inspect(value, { ...options, depth }),
     __franken_fs_read: (...args) => dispatch('fs_read', ...args),
     __franken_fs_write: (...args) => dispatch('fs_write', ...args) };
   Object.assign(context, globals);

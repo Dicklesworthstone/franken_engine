@@ -90,6 +90,11 @@ STEERED = {
     "to_json": "JSON.stringify([{}, { toJSON() { emit(i); return 0; } }][b]);",
     "default_value": "((x = emit(i)) => 0)([1, undefined][b]);",
     "exception": "try { [null, () => 1][b](); emit(i); } catch (e) {}",
+    # A NUL is rejected before the host learns the path. ENOENT, by contrast,
+    # carries a filesystem observation even when the path is public.
+    "fs_error_path":
+        "try { fs.readFileSync('bad-' + b + '\\0'); }"
+        " catch (e) { if (e.message.includes('bad-1')) emit(i); }",
     "json_syntax_error":
         "let f = 0; try { JSON.parse(['1', '}'][b]); } catch (e) { f = 1; } if (f === 1) emit(i);",
     "callback_syntax_error":
@@ -231,6 +236,8 @@ COPIED = {
     "copy_proxy_has_key":
         "let X = ''; S in new Proxy({}, { has(t, k) { X = k; return true; } });",
     "copy_error_text": "let X = ''; try { (void 0)[S]; } catch (e) { X = e.message; }",
+    "copy_fs_error_path":
+        "let X = ''; try { fs.readFileSync('bad-' + S + '\\0'); } catch (e) { X = e.message; }",
 }
 
 # The same, through what a callback, promise handler or listener was given.

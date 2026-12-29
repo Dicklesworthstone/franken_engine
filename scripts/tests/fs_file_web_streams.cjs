@@ -38,6 +38,7 @@ function fixture(hook = () => undefined) {
   const context = vm.createContext({ Buffer, Promise, WeakMap, Reflect, ArrayBuffer,
     Array, Object, Symbol, AggregateError, Error, TypeError, RangeError, Uint8Array, DataView,
     require(name) { assert.equal(name, 'stream/web'); loads++; return web; },
+    __franken_util_inspect: (value, depth, options) => require('node:util').inspect(value, { ...options, depth }),
     __franken_fs_read: effect.bind(null, 'fs:read'),
     __franken_fs_write: effect.bind(null, 'fs:write') });
   const api = vm.runInContext(source, context);

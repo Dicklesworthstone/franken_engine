@@ -1259,6 +1259,10 @@ mod web_stream_tests {
     #[test]
     fn standalone_fs_esm_imports_route_extended_and_option_calls_to_shared_fs_module() {
         for source in [
+            "import { readFileSync } from 'node:fs'; readFileSync('a', 'buffer');",
+            "import { readFile } from 'node:fs/promises'; readFile('a', 'invalid');",
+            "import fs from 'node:fs'; fs.realpathSync('a', 5);",
+            "import * as fsp from 'node:fs/promises'; fsp.readdir('tree', 'hex');",
             "import { truncateSync, statSync, readFileSync } from 'node:fs'; const fs = require('fs'); truncateSync('a', 1); statSync('a'); readFileSync('a'); fs.truncate('b', 0, () => {});",
             "import { writeFileSync, appendFileSync, readFileSync } from 'node:fs'; writeFileSync('a', 'x', { flag: 'wx' }); appendFileSync('a', 'y', { flag: 'ax' }); readFileSync('a', 'utf8');",
             "import { writeFileSync } from 'node:fs'; writeFileSync('a', 'x', { flag: 'wx' });",
@@ -1298,6 +1302,8 @@ mod web_stream_tests {
     fn standalone_fs_esm_rewrite_preserves_oneshot_and_fail_closed_boundaries() {
         // Simple one-shot calls keep their zero-builtin direct-call lowering.
         for oneshot in [
+            "import { readFileSync } from 'node:fs'; readFileSync('a', '');",
+            "import * as fsp from 'node:fs/promises'; fsp.readFile('a', 'base64');",
             "import { writeFileSync, readFileSync } from 'node:fs'; writeFileSync('out.txt', 'bytes'); readFileSync('out.txt');",
             "import { readFile, writeFileSync } from 'node:fs'; writeFileSync('out.txt', 'bytes'); readFile('out.txt', function (err, data) {});",
             "import { writeFile, readFile } from 'node:fs/promises'; writeFile('out.txt', 'bytes'); readFile('out.txt');",

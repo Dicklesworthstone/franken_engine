@@ -54,10 +54,11 @@ pub(super) const SOURCE_BYTES: usize = SOURCE.len();
 static FILESYSTEM_SOURCE: NativeModuleSource = NativeModuleSource::new("franken:fs", SOURCE);
 const PROMISE_READ_INTRINSIC: &str = "%FsReadPromise";
 const QUEUE_MICROTASK_INTRINSIC: &str = "%FsQueueMicrotask";
-const PLACEHOLDERS: [(&str, &str); 3] = [
+const PLACEHOLDERS: [(&str, &str); 4] = [
     ("__franken_fs_read", "%FsRead"),
     ("__franken_fs_write", "%FsWrite"),
     ("__franken_fs_class", "%FsClass"),
+    ("__franken_util_inspect", "%UtilInspect"),
 ];
 const GLOBALS: [&str; 17] = [
     "Promise",
@@ -942,16 +943,9 @@ impl Walk for DirectFsCalls {
             } = callee.as_ref()
             && direct_fs_module(object) == Some(DirectFsModule::Promises)
             && super::super::well_formed_static_name(property) == Some("readFile")
-            && matches!(
-                arguments.as_slice(),
-                [Expression::StringLiteral(_)]
-                    | [
-                        Expression::StringLiteral(_),
-                        Expression::StringLiteral(_)
-                            | Expression::UndefinedLiteral
-                            | Expression::NullLiteral
-                    ]
-            )
+            && matches!(arguments.as_slice(), [Expression::StringLiteral(_), ..])
+            && arguments.len() <= 2
+            && super::super::direct_fs_read_options("readFile", arguments.get(1))
         {
             // The current authority collector does not summarize arbitrary
             // deferred guest functions. Keep those calls on the full facade
@@ -981,10 +975,7 @@ impl Walk for DirectFsCalls {
             // semantics before the native bridge's data-only lookup. Even an
             // object literal can inherit signal/flag/encoding accessors.
             // Recursive directory options likewise need the shared collector.
-            && (!matches!(method, "readFileSync" | "readdirSync")
-                || arguments.get(1).is_none_or(|options| matches!(options,
-                    Expression::UndefinedLiteral | Expression::NullLiteral
-                    | Expression::StringLiteral(_))))
+            && super::super::direct_fs_read_options(method, arguments.get(1))
             // Whole-file write option objects carry flag/flush/getter semantics.
             // Their facade opens an owned descriptor instead of dropping those
             // options on the one-shot write/append host effect.
@@ -1255,6 +1246,7 @@ mod tests {
             "%FsRead".into(),
             "%FsWrite".into(),
             "%NodeError".into(),
+            "%UtilInspect".into(),
             "arguments".into(),
             "globalThis".into(),
             "require".into(),
@@ -1402,7 +1394,13 @@ mod tests {
         assert!(ordinary_names.contains("Buffer"));
         assert!(ordinary_names.contains("Promise"));
         assert!(!ordinary_names.contains("globalThis"));
-        for intrinsic in ["%FsRead", "%FsWrite", "%FsQueueMicrotask", "%FsClass"] {
+        for intrinsic in [
+            "%FsRead",
+            "%FsWrite",
+            "%FsQueueMicrotask",
+            "%FsClass",
+            "%UtilInspect",
+        ] {
             assert!(ordinary_names.contains(intrinsic));
             assert!(protected_names.contains(intrinsic));
         }
@@ -2765,6 +2763,46 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn file_encoding_conversion_keeps_only_supported_native_reads_direct_bd_x8ote() {
+        for read in [
+            "require('fs').readFileSync",
+            "require('node:fs/promises').readFile",
+        ] {
+            for (name, direct) in [
+                ("", true),
+                ("hEX", true),
+                ("buffer", false),
+                ("nope", false),
+            ] {
+                let source = format!("{read}('file', '{name}');");
+                assert_eq!(
+                    direct_fs_calls(&parse(&source)).unwrap().is_some(),
+                    direct,
+                    "{source}"
+                );
+            }
+        }
+        for method in ["readdirSync", "readlinkSync", "realpathSync"] {
+            for (options, direct) in [
+                ("'utf-8'", true),
+                ("'buffer'", false),
+                ("'hex'", false),
+                ("'nope'", false),
+                ("5", false),
+                ("options", false),
+            ] {
+                let source = format!("require('fs').{method}('file', {options});");
+                assert_eq!(
+                    direct_fs_calls(&parse(&source)).unwrap().is_some(),
+                    direct,
+                    "{source}"
+                );
+            }
+        }
+    }
+
     #[test]
     fn recursive_readdir_and_dynamic_options_never_bypass_the_directory_collector() {
         for source in [

@@ -9,6 +9,9 @@
   var bufferFrom = Buffer.from;
   var isBuffer = Buffer.isBuffer;
   var isEncoding = Buffer.isEncoding;
+  var stringSlice = String.prototype.slice;
+  var createObject = Object.create;
+  var stringValue = String;
   var bufferConcat = Buffer.concat;
   var bufferSlice = Buffer.prototype.subarray;
   var bufferToString = Buffer.prototype.toString;
@@ -41,7 +44,9 @@
   function readFileSync(path, options) {
     // Like Node, the synchronous API validates the options bag but does not
     // cancel a read because an otherwise valid signal has already aborted.
-    return __franken_fs_read('\0fsop:read', path, readOptions(options, false, true));
+    var settings = readOptions(options, false, true);
+    var value = __franken_fs_read('\0fsop:read', path, settings);
+    return settings.decodeBuffer ? decodeBufferName(value) : value;
   }
   function writeFileSync(path, data, options) {
     if (options !== null && typeof options === 'object') {
@@ -81,7 +86,16 @@
     return __franken_fs_read('\0fsop:fstat', fd, { bigint: bigint });
   }
   function readdirSync(path, options) {
-    return __franken_fs_read('\0fsop:readdir', path, options);
+    var encoding = nameEncoding(options);
+    var typed = options != null && typeof options === 'object' && options.withFileTypes === true;
+    var entries = __franken_fs_read('\0fsop:readdir', path, { withFileTypes: typed });
+    if (encoding !== null) {
+      for (var i = 0; i < entries.length; i++) {
+        if (typed) { entries[i].name = encodeName(entries[i].name, encoding); }
+        else { entries[i] = encodeName(entries[i], encoding); }
+      }
+    }
+    return entries;
   }
   function mkdirSync(path, options) {
     return __franken_fs_write('\0fsop:mkdir', path, options);
@@ -123,10 +137,12 @@
     return __franken_fs_write('\0fsop:utimes', path, atime, mtime);
   }
   function realpathSync(path, options) {
-    return __franken_fs_read('\0fsop:realpath', path, options);
+    var encoding = nameEncoding(options);
+    return encodeName(__franken_fs_read('\0fsop:realpath', path), encoding);
   }
   function readlinkSync(path, options) {
-    return __franken_fs_read('\0fsop:readlink', path, options);
+    var encoding = nameEncoding(options);
+    return encodeName(__franken_fs_read('\0fsop:readlink', path), encoding);
   }
   function symlinkSync(target, path, type) {
     return __franken_fs_write('\0fsop:symlink', target, path, type);
@@ -300,29 +316,31 @@
   }
   function validateCallback(callback) {
     if (typeof callback !== 'function') {
-      var error = new TypeError('The "cb" argument must be of type function');
-      error.code = 'ERR_INVALID_ARG_TYPE';
-      throw error;
+      throw wrongType('cb', 'of type function', callback);
     }
   }
   function readFile(path, options, callback) {
-    if (typeof options === 'function') {
+    if (!callback && typeof options === 'function') {
       callback = options;
       options = undefined;
     }
-    validateCallback(callback);
+    validateCallback(callback || options);
     var settings = readOptions(options, true);
     // Node reports pre-abort synchronously to the callback, without reading
     // the open flag or entering the filesystem boundary. Getter failures
     // while observing the signal remain synchronous throws, not callbacks.
     var aborted = abortError(settings.signal);
     if (aborted !== undefined) { callback(aborted); return; }
-    if (options !== null && typeof options === 'object') { settings.flag = options.flag; }
+    if (options !== null && typeof options === 'object') { settings.flag = readFlag(options.flag); }
     // The closure adapter also accepts bound/builtin callbacks; the native
     // host-I/O scheduler owns completion timing and filesystem result labels.
     return __franken_fs_read('\0fsop:read', path, settings, function (error, value) {
       var aborted = abortError(settings.signal);
       if (aborted !== undefined) { callback(aborted); return; }
+      if (!error && settings.decodeBuffer) {
+        try { value = decodeBufferName(value); }
+        catch (failure) { callback(failure); return; }
+      }
       callback(error, value);
     });
   }
@@ -390,6 +408,77 @@
     error.code = 'ERR_INVALID_ARG_TYPE';
     return error;
   }
+  // Diagnostics must not invoke a caller's toString or inspect hook.
+  function displayValue(value, limit, cut) {
+    var options = createObject(null);
+    options.customInspect = false;
+    options.getters = false;
+    var text = __franken_util_inspect(value, 2, options);
+    return text.length > limit ? apply(stringSlice, text, [0, cut]) + '...' : text;
+  }
+  function wrongType(name, expected, value, property) {
+    var received = value == null ? stringValue(value) :
+      typeof value === 'object' ? (arrayIsArray(value) ? 'an instance of Array' : 'an instance of Object') :
+      'type ' + typeof value + ' (' + displayValue(value, 28, 25) + ')';
+    var error = new TypeError('The "' + name + (property ? '" property' : '" argument') +
+      ' must be ' + expected + '. Received ' + received);
+    error.code = 'ERR_INVALID_ARG_TYPE';
+    return error;
+  }
+  function invalidValue(name, reason, value) {
+    var error = new TypeError("The argument '" + name + "' is invalid" + reason +
+      '. Received ' + displayValue(value, 128, 128));
+    error.code = 'ERR_INVALID_ARG_VALUE';
+    return error;
+  }
+  function readFlag(value) {
+    if (typeof value === 'string') {
+      switch (value) {
+        case 'r': case 'rs': case 'sr': case 'r+': case 'rs+': case 'sr+':
+        case 'w': case 'wx': case 'xw': case 'w+': case 'wx+': case 'xw+':
+        case 'a': case 'ax': case 'xa': case 'as': case 'sa':
+        case 'a+': case 'ax+': case 'xa+': case 'as+': case 'sa+': break;
+        default: throw invalidValue('flags', '', value);
+      }
+    } else if (typeof value === 'number') {
+      if ((value | 0) !== value) {
+        var bound = value % 1 === 0 ? '>= -2147483648 && <= 2147483647' : 'an integer';
+        var error = new RangeError('The value of "flags" is out of range. It must be ' +
+          bound + '. Received ' + stringValue(value));
+        error.code = 'ERR_OUT_OF_RANGE';
+        throw error;
+      }
+    } else if (value != null) { throw invalidValue('flags', '', value); }
+    return value;
+  }
+  function checkedEncoding(value, fallback) {
+    if (!value) { return fallback; }
+    if (value !== 'buffer' && !isEncoding(value)) {
+      throw invalidValue('encoding', ' encoding', value);
+    }
+    return value;
+  }
+  function nameEncoding(options) {
+    if (options == null || typeof options === 'function') { return null; }
+    var encoding = fileOptions(options, null, true).encoding;
+    return encoding === 'utf8' || encoding === 'utf-8' ? null : encoding;
+  }
+  function encodeName(name, encoding) {
+    if (encoding === null) { return name; }
+    var bytes = bufferFrom(name);
+    return encoding === 'buffer' ? bytes : apply(bufferToString, bytes, [encoding]);
+  }
+  // 'buffer' is a valid filename encoding. A file read accepts it at
+  // validation, then fails decoding nonempty bytes *after* a successful read.
+  function unknownBufferEncoding() {
+    var error = new TypeError('Unknown encoding: buffer');
+    error.code = 'ERR_UNKNOWN_ENCODING';
+    return error;
+  }
+  function decodeBufferName(bytes) {
+    if (apply(typedLength, bytes, []) === 0) { return ''; }
+    throw unknownBufferEncoding();
+  }
   function byteBuffer(buffer, window) {
     if (!isView(buffer)) { throw argumentError('buffer (expected ArrayBufferView)'); }
     var backing;
@@ -439,18 +528,16 @@
   function fileOptions(options, defaultEncoding, signalPresenceOnly, skipSignal) {
     if (options === undefined || options === null) { options = {}; }
     if (typeof options === 'string') { options = { encoding: options }; }
-    if (typeof options !== 'object') { throw argumentError('options'); }
-    var encoding = options.encoding;
-    if (encoding === undefined || encoding === null) { encoding = defaultEncoding; }
-    if (encoding !== null && !isEncoding(encoding)) {
-      var error = new TypeError('Invalid encoding: ' + encoding);
-      error.code = 'ERR_INVALID_ARG_VALUE';
-      throw error;
+    if (typeof options !== 'object') { throw wrongType('options', 'one of type string or object', options); }
+    var encoding = checkedEncoding(options.encoding, defaultEncoding);
+    if (encoding === 'buffer' && defaultEncoding !== null) {
+      // Reject before an invalid write can open or truncate the file.
+      throw unknownBufferEncoding();
     }
     var signal = skipSignal ? undefined : options.signal;
     if (signal !== undefined && (signal === null || typeof signal !== 'object' ||
         (signalPresenceOnly ? !('aborted' in signal) : typeof signal.aborted !== 'boolean'))) {
-      throw argumentError('options.signal');
+      throw wrongType('options.signal', 'an instance of AbortSignal', signal, true);
     }
     return { encoding: encoding, signal: signal };
   }
@@ -472,9 +559,11 @@
     var validated = fileOptions(options, null, true, skipSignal);
     // Own fields keep guest prototype setters out of the bridge snapshot,
     // including the callback path's deferred flag assignment below.
-    var settings = { encoding: validated.encoding, signal: validated.signal, flag: undefined };
+    var decodeBuffer = validated.encoding === 'buffer';
+    var settings = { encoding: decodeBuffer ? null : validated.encoding,
+      decodeBuffer: decodeBuffer, signal: validated.signal, flag: undefined };
     if (!deferFlag && options !== null && typeof options === 'object') {
-      settings.flag = options.flag;
+      settings.flag = readFlag(options.flag);
     }
     return settings;
   }
@@ -533,6 +622,7 @@
     // Compact even a single partial chunk so a tiny public result does not
     // keep its entire 16 KiB staging allocation alive.
     var result = bufferConcat(chunks, total);
+    if (options.encoding === 'buffer') { return decodeBufferName(result); }
     return options.encoding === null ? result :
       apply(bufferToString, result, [options.encoding]);
   }
@@ -1005,7 +1095,7 @@
     function settings(options, owner, writable) {
       if (options === undefined || options === null) { options = {}; }
       if (typeof options === 'string') { options = { encoding: options }; }
-      if (typeof options !== 'object') { throw argumentError('options'); }
+      if (typeof options !== 'object') { throw wrongType('options', 'one of type string or object', options); }
       // Do not silently accept a replacement provider while ignoring it.
       // All I/O in this adapter belongs to the existing gated host provider.
       if (options.fs !== undefined) { throw argumentError('options.fs (unsupported provider override)'); }
@@ -1025,13 +1115,13 @@
       // stream implementation does not provide all of Node's option checks.
       if (highWaterMark !== undefined) { position(highWaterMark, 'highWaterMark'); }
       if (encoding !== undefined && encoding !== null && !isEncoding(encoding)) {
-        throw argumentError('encoding');
+        throw invalidValue('encoding', ' encoding', encoding);
       }
       // Keep the file API's optional-signal shape check. The shared stream
       // constructor authenticates the AbortSignal brand using realm accessors;
       // never consult replaceable public state or listener methods here.
       if (signal !== undefined && (signal === null || typeof signal !== 'object')) {
-        throw argumentError('options.signal');
+        throw wrongType('options.signal', 'an instance of AbortSignal', signal, true);
       }
       if (start !== undefined) { position(start, 'start'); }
       if (end === undefined) { end = 1 / 0; }
@@ -1465,7 +1555,10 @@
           // before its callback is delivered. Cancellation changes completion,
           // not that completed effect prefix, and must not escape the callback
           // leaving the caller's Promise permanently pending.
-          try { checkAbort(settings.signal); }
+          try {
+            checkAbort(settings.signal);
+            if (!error && settings.decodeBuffer) { value = decodeBufferName(value); }
+          }
           catch (abortError) { reject(abortError); return; }
           if (error) { reject(error); } else { resolve(value); }
         });

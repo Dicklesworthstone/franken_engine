@@ -50,8 +50,10 @@ function createHarness(options = {}) {
   }
   const source = options.source || fs.readFileSync(process.env.READ_LINES_FS_SOURCE ||
     path.join(base, 'fs_module.js'), 'utf8');
-  const api = new Function('__franken_fs_read', '__franken_fs_write', 'require', 'return ' + source)(
-    effect.bind(null, 'fs:read'), effect.bind(null, 'fs:write'), load);
+  const api = new Function('__franken_fs_read', '__franken_fs_write', 'require',
+    '__franken_util_inspect', 'return ' + source)(
+    effect.bind(null, 'fs:read'), effect.bind(null, 'fs:write'), load,
+    (value, depth, options) => require('node:util').inspect(value, { ...options, depth }));
   return { api, streams, readline, live, effects, loads };
 }
 module.exports = { createHarness };

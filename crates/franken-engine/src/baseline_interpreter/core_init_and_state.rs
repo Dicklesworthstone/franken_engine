@@ -3897,10 +3897,11 @@ impl InterpreterCore {
 
     /// Optional file offset for descriptor `readSync`/`writeSync`.
     /// `undefined`, `null`, and `-1` select the descriptor cursor; any other
-    /// value must be a nonnegative safe integer so invalid positions fail
-    /// before reaching the host provider.
+    /// number must be a nonnegative safe integer. Reads also accept BigInt
+    /// offsets up to the signed host limit less one, without rounding via f64.
     fn fs_fd_position_argument(
         &mut self,
+        operation: FsOperation,
         value: Option<&Value>,
     ) -> Result<Option<u64>, InterpreterError> {
         let number = match value {
@@ -3909,6 +3910,36 @@ impl InterpreterCore {
             Some(Value::Float(number)) if number.inner() == -1.0 => return Ok(None),
             Some(Value::Int(number)) => *number as f64,
             Some(Value::Float(number)) => number.inner(),
+            Some(Value::BigInt(digits)) if operation == FsOperation::ReadFd => {
+                let parsed = digits.parse::<i64>();
+                match parsed {
+                    Ok(-1) => return Ok(None),
+                    Ok(n) if (0..i64::MAX).contains(&n) => return Ok(Some(n as u64)),
+                    _ => {}
+                }
+                let received = if parsed.is_ok_and(|n| n.unsigned_abs() <= 1 << 32) {
+                    digits.to_string()
+                } else {
+                    group_decimal_digits(digits)
+                };
+                return Err(self.throw_buffer_node_error(
+                    "RangeError",
+                    "ERR_OUT_OF_RANGE",
+                    format!(
+                        "The value of \"position\" is out of range. It must be >= -1 && <= 9223372036854775806. Received {received}n"
+                    ),
+                ));
+            }
+            Some(other) if operation == FsOperation::ReadFd => {
+                let received = self.node_received_description(other);
+                return Err(self.throw_buffer_node_error(
+                    "TypeError",
+                    "ERR_INVALID_ARG_TYPE",
+                    format!(
+                        "The \"position\" argument must be of type bigint or integer. Received {received}"
+                    ),
+                ));
+            }
             _ => {
                 return Err(self.throw_buffer_node_error(
                     "TypeError",
@@ -3917,15 +3948,14 @@ impl InterpreterCore {
                 ));
             }
         };
-        if !number.is_finite()
-            || number.fract() != 0.0
-            || number < 0.0
-            || number > MAX_SAFE_INTEGER as f64
-        {
-            return Err(self.throw_buffer_node_error(
-                "RangeError",
-                "ERR_OUT_OF_RANGE",
-                "File position is out of range".to_string(),
+        if !number.is_finite() || number.fract() != 0.0 {
+            return Err(self.number_out_of_range("position", "an integer", number));
+        }
+        if number < 0.0 || number > MAX_SAFE_INTEGER as f64 {
+            return Err(self.number_out_of_range(
+                "position",
+                ">= -1 && <= 9007199254740991",
+                number,
             ));
         }
         Ok(Some(number as u64))
@@ -4033,6 +4063,37 @@ impl InterpreterCore {
                 "with_file_types={}",
                 self.fs_option_is_true(args.get(1), "withFileTypes")
             )],
+            FsOperation::Access => {
+                // accessSync uses the native (unprefixed) errors, even
+                // when a literal direct call skips the JS facade.
+                let mode = match args.get(1) {
+                    None | Some(Value::Undefined | Value::Null) => 0,
+                    Some(Value::Int(mode)) => *mode,
+                    Some(Value::Float(mode)) if mode.inner().is_finite() => mode.inner() as i64,
+                    Some(Value::Float(_)) => {
+                        return Err(self.throw_native_node_error(
+                            "RangeError",
+                            "ERR_OUT_OF_RANGE",
+                            "mode is out of range",
+                        ));
+                    }
+                    _ => {
+                        return Err(self.throw_native_node_error(
+                            "TypeError",
+                            "ERR_INVALID_ARG_TYPE",
+                            "mode must be int32 or null/undefined",
+                        ));
+                    }
+                };
+                if !(0..=7).contains(&mode) {
+                    return Err(self.throw_native_node_error(
+                        "RangeError",
+                        "ERR_OUT_OF_RANGE",
+                        "mode is out of range: >= 0 && <= 7",
+                    ));
+                }
+                Vec::new()
+            }
             FsOperation::Remove => vec![
                 format!(
                     "recursive={}",
@@ -4094,7 +4155,9 @@ impl InterpreterCore {
                 } else {
                     args.get(4).cloned()
                 };
-                if let Some(position) = self.fs_fd_position_argument(position_arg.as_ref())? {
+                if let Some(position) =
+                    self.fs_fd_position_argument(operation, position_arg.as_ref())?
+                {
                     arguments.push(format!("position={position}"));
                 }
                 arguments
@@ -4166,7 +4229,7 @@ impl InterpreterCore {
                     },
                 };
                 let mut arguments = vec![format!("fd={fd}"), format!("length={length}")];
-                if let Some(position) = self.fs_fd_position_argument(args.get(4))? {
+                if let Some(position) = self.fs_fd_position_argument(operation, args.get(4))? {
                     arguments.push(format!("position={position}"));
                 }
                 arguments
@@ -4180,7 +4243,6 @@ impl InterpreterCore {
             | FsOperation::ReadLink
             | FsOperation::Unlink
             | FsOperation::RemoveDir
-            | FsOperation::Access
             | FsOperation::Realpath
             | FsOperation::Mkdtemp => Vec::new(),
         })

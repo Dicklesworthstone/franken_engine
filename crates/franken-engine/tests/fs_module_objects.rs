@@ -538,6 +538,152 @@ fn facade_promise_read_checks_abort_at_native_completion_without_erasing_effects
 }
 
 #[test]
+fn empty_encoding_preserves_binary_bytes_and_async_delivery_bd_x8ote() {
+    let root = tempfile::tempdir().expect("sandbox");
+    std::fs::write(root.path().join("input"), [0xff, 0, 0x80]).expect("input");
+    for (source, expected) in [
+        (
+            "const b = require('node:fs').readFileSync('input', ''); \
+             console.log(Buffer.isBuffer(b), b.toString('hex'));",
+            vec!["true ff0080"],
+        ),
+        (
+            "let gets = 0; const fs = require('fs'); \
+             const b = fs.readFileSync('input', {get encoding() { gets++; return ''; }}); \
+             console.log(Buffer.isBuffer(b), b.toString('hex'), gets);",
+            vec!["true ff0080 1"],
+        ),
+        (
+            "require('fs/promises').readFile('input', '').then( \
+               b => console.log(Buffer.isBuffer(b), b.toString('hex'))); \
+             console.log('queued');",
+            vec!["queued", "true ff0080"],
+        ),
+        (
+            "require('fs').readFile('input', {encoding: ''}, \
+               (e, b) => console.log(e === null, Buffer.isBuffer(b), b.toString('hex'))); \
+             console.log('queued');",
+            vec!["queued", "true true ff0080"],
+        ),
+        (
+            "require('fs').readFile('input', 'buffer', \
+               (e, b) => console.log(e.code, typeof b)); console.log('queued');",
+            vec!["queued", "ERR_UNKNOWN_ENCODING undefined"],
+        ),
+        (
+            "require('fs/promises').readFile('input', 'buffer').then( \
+               () => console.log('unexpected'), e => console.log(e.code)); console.log('queued');",
+            vec!["queued", "ERR_UNKNOWN_ENCODING"],
+        ),
+    ] {
+        let (output, effects) = run_granting_with_effect_count(
+            source,
+            root.path(),
+            &[
+                "vm_dispatch",
+                "heap_allocate",
+                "builtin",
+                "console",
+                "fs_read",
+            ],
+        )
+        .unwrap_or_else(|error| panic!("{source}: {error}"));
+        assert_eq!(output, expected, "{source}");
+        assert_eq!(effects, 1, "{source}");
+    }
+}
+
+#[test]
+fn filesystem_option_errors_preserve_read_order_and_authority_bd_x8ote() {
+    let root = tempfile::tempdir().expect("sandbox");
+    std::fs::write(root.path().join("empty"), "").expect("empty");
+    std::fs::write(root.path().join("input"), "abc").expect("input");
+    let (output, effects) = run_granting_with_effect_count(
+        r#"
+        const fs = require('fs');
+        try { fs.readFileSync('missing', 'nope'); } catch (e) { console.log(String(e)); }
+        try { fs.readFileSync('missing', 'buffer'); } catch (e) { console.log(e.code); }
+        try { fs.readFileSync('input', 'buffer'); } catch (e) { console.log(String(e)); }
+        console.log(fs.readFileSync('empty', 'buffer') === '');
+        try { fs.realpathSync('input', 5); } catch (e) { console.log(e.message); }
+        try { fs.readdirSync('.', {encoding: 'bad'}); } catch (e) { console.log(e.code); }
+        try { fs.readFileSync('input', {flag: 'nonsense'}); } catch (e) { console.log(e.code); }
+        "#,
+        root.path(),
+        &[
+            "vm_dispatch",
+            "heap_allocate",
+            "builtin",
+            "console",
+            "fs_read",
+        ],
+    )
+    .expect("option validation and post-read decode failures are catchable");
+    assert_eq!(
+        output,
+        [
+            "TypeError [ERR_INVALID_ARG_VALUE]: The argument 'encoding' is invalid encoding. Received 'nope'",
+            "ENOENT",
+            "TypeError [ERR_UNKNOWN_ENCODING]: Unknown encoding: buffer",
+            "true",
+            "The \"options\" argument must be one of type string or object. Received type number (5)",
+            "ERR_INVALID_ARG_VALUE",
+            "ERR_INVALID_ARG_VALUE",
+        ]
+    );
+    assert_eq!(
+        effects, 3,
+        "only the three 'buffer' reads reach the provider"
+    );
+}
+
+#[test]
+fn direct_fs_checks_mode_and_position_before_dispatch_bd_x8ote() {
+    let root = tempfile::tempdir().expect("sandbox");
+    let (output, effects) = run_granting_with_effect_count(
+        r#"
+        const fs = require('node:fs');
+        try { fs.accessSync('missing', 'read'); } catch (e) { console.log(e.code, String(e)); }
+        try { fs.accessSync('missing', 8); } catch (e) { console.log(e.code, String(e)); }
+        const b = Buffer.alloc(1);
+        try { fs.readSync(12345, b, 0, 1, 'bad'); } catch (e) { console.log(String(e)); }
+        try { fs.readSync(12345, b, 0, 1, -2n); } catch (e) { console.log(e.message); }
+        "#,
+        root.path(),
+        &[
+            "vm_dispatch",
+            "heap_allocate",
+            "builtin",
+            "console",
+            "fs_read",
+        ],
+    )
+    .expect("direct validation");
+    assert_eq!(effects, 0);
+    assert_eq!(
+        output,
+        [
+            "ERR_INVALID_ARG_TYPE TypeError: mode must be int32 or null/undefined",
+            "ERR_OUT_OF_RANGE RangeError: mode is out of range: >= 0 && <= 7",
+            "TypeError [ERR_INVALID_ARG_TYPE]: The \"position\" argument must be of type bigint or integer. Received type string ('bad')",
+            "The value of \"position\" is out of range. It must be >= -1 && <= 9223372036854775806. Received -2n",
+        ]
+    );
+    std::fs::write(root.path().join("input"), "ABC").expect("input");
+    assert_eq!(
+        run(
+            "const fs = require('fs'); const fd = fs.openSync('input', 'r'); \
+             const b = Buffer.alloc(2); fs.readSync(fd, b, 0, 1, 2n); \
+             fs.readSync(fd, b, 1, 1, -1n); fs.closeSync(fd); console.log(b.toString());",
+            root.path(),
+            &["fs_read", "fs_write"],
+        )
+        .expect("positioned BigInt read preserves cursor"),
+        ["CA"]
+    );
+}
+
+#[test]
 fn facade_sync_reads_resolve_options_and_ignore_only_the_aborted_state() {
     let root = tempfile::tempdir().expect("sandbox");
     std::fs::write(root.path().join("input.txt"), "native bytes").expect("input");

@@ -6708,18 +6708,18 @@ impl InterpreterCore {
     /// (`readFileSync(p, { encoding: 'utf8' })`). Returns the encoding string when
     /// present; an options object whose own `encoding` property is absent or
     /// non-string (e.g. `{ encoding: null }`) yields `None`, matching Node's
-    /// Buffer result, as does a missing second argument. Only the object's own
+    /// Buffer result, as does a missing or empty encoding. Only the object's own
     /// `encoding` property is consulted (no prototype walk), mirroring how Node
     /// reads the options bag.
     pub(super) fn resolve_fs_read_encoding(&self, second_arg: Option<&Value>) -> Option<String> {
         match second_arg? {
-            Value::Str(s) => Some(s.to_string()),
+            Value::Str(s) if !s.is_empty() => Some(s.to_string()),
             Value::Object(id) => match self
                 .heap
                 .get(id.0 as usize)
                 .and_then(|object| object.properties.get("encoding").cloned())
             {
-                Some(Value::Str(s)) => Some(s.to_string()),
+                Some(Value::Str(s)) if !s.is_empty() => Some(s.to_string()),
                 _ => None,
             },
             _ => None,
@@ -6911,7 +6911,7 @@ impl InterpreterCore {
     /// with the decode arms below — every recognized arm there must be listed here.
     /// Used by `dispatch_host_io_hostcall` to reject an unknown `fs:read` encoding
     /// with a JS-catchable `TypeError` BEFORE the read runs, matching Node.
-    pub(super) fn is_recognized_fs_encoding(encoding: &str) -> bool {
+    pub(crate) fn is_recognized_fs_encoding(encoding: &str) -> bool {
         matches!(
             encoding.to_ascii_lowercase().as_str(),
             "utf8"

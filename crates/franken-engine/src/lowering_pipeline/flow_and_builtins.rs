@@ -7315,6 +7315,30 @@ fn is_primitive_fs_option(expr: &Expression) -> bool {
     )
 }
 
+/// CommonJS and ESM must agree on which reads can skip the JS facade.
+/// The native file reader decodes bytes. Directory and link operations
+/// return UTF-8 names. Leave other conversions and error ordering to JS.
+pub(super) fn direct_fs_read_options(method: &str, options: Option<&Expression>) -> bool {
+    let file = match method {
+        "readFileSync" | "readFile" => true,
+        "readdirSync" | "readdir" | "readlinkSync" | "realpathSync" => false,
+        _ => return true,
+    };
+    match options {
+        None | Some(Expression::UndefinedLiteral | Expression::NullLiteral) => true,
+        Some(Expression::StringLiteral(name)) => name.as_str().is_some_and(|name| {
+            name.is_empty()
+                || name.eq_ignore_ascii_case("utf8")
+                || name.eq_ignore_ascii_case("utf-8")
+                || (file
+                    && crate::baseline_interpreter::InterpreterCore::is_recognized_fs_encoding(
+                        name,
+                    ))
+        }),
+        _ => false,
+    }
+}
+
 fn is_valid_legacy_fs_named_call(import_name: &str, arguments: &[Expression]) -> bool {
     if arguments
         .iter()
@@ -7325,14 +7349,15 @@ fn is_valid_legacy_fs_named_call(import_name: &str, arguments: &[Expression]) ->
     match import_name {
         "readFileSync" => {
             (1..=2).contains(&arguments.len())
-                && arguments.get(1).is_none_or(is_primitive_fs_option)
+                && direct_fs_read_options(import_name, arguments.get(1))
         }
         "writeFileSync" => {
             (2..=3).contains(&arguments.len())
                 && arguments.get(2).is_none_or(is_primitive_fs_option)
         }
         "readFile" => {
-            arguments.len() == 2 || (arguments.len() == 3 && is_primitive_fs_option(&arguments[1]))
+            arguments.len() == 2
+                || (arguments.len() == 3 && direct_fs_read_options(import_name, arguments.get(1)))
         }
         "writeFile" => {
             arguments.len() == 3 && !matches!(arguments[2], Expression::ObjectLiteral(_))
@@ -7351,7 +7376,7 @@ fn is_valid_legacy_fs_promises_named_call(import_name: &str, arguments: &[Expres
     match import_name {
         "readFile" => {
             (1..=2).contains(&arguments.len())
-                && arguments.get(1).is_none_or(is_primitive_fs_option)
+                && direct_fs_read_options(import_name, arguments.get(1))
         }
         "writeFile" => arguments.len() == 2,
         _ => false,
@@ -7372,8 +7397,7 @@ fn is_valid_legacy_fs_namespace_method_call(method: &str, arguments: &[Expressio
         return false;
     };
     spec.accepts_arity(arguments.len())
-        && (!matches!(method, "readFileSync" | "readdirSync")
-            || arguments.get(1).is_none_or(is_primitive_fs_option))
+        && direct_fs_read_options(method, arguments.get(1))
         && (!matches!(method, "writeFileSync" | "appendFileSync")
             || arguments.get(2).is_none_or(is_primitive_fs_option))
 }
@@ -7389,7 +7413,10 @@ fn is_valid_legacy_fs_promises_namespace_method_call(
         return false;
     }
     match method {
-        "readFile" | "readdir" | "mkdir" => {
+        "readFile" | "readdir" => {
+            (1..=2).contains(&arguments.len()) && direct_fs_read_options(method, arguments.get(1))
+        }
+        "mkdir" => {
             (1..=2).contains(&arguments.len())
                 && arguments.get(1).is_none_or(is_primitive_fs_option)
         }

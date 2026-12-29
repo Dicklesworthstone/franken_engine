@@ -36,7 +36,9 @@ function fixture(t, hooks = {}) {
     throw new Error('Unexpected host effect ' + operation);
   }
   const raw = new Function('__franken_fs_read', '__franken_fs_write', 'require',
-    'return ' + source('fs_module.js'))(host, () => { throw new Error('No write authority'); }, require);
+    '__franken_util_inspect', 'return ' + source('fs_module.js'))(
+    host, () => { throw new Error('No write authority'); }, require,
+    (value, depth, options) => require('node:util').inspect(value, { ...options, depth }));
   const module = directoryInstaller(raw);
   const originalOpen = module.opendirSync, originalRead = module.Dir.prototype.readSync;
   const originalClose = module.Dir.prototype.closeSync;

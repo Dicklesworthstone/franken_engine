@@ -21,6 +21,9 @@
   var dataBuffer = Object.getOwnPropertyDescriptor(DataView.prototype, 'buffer').get;
   var dataOffset = Object.getOwnPropertyDescriptor(DataView.prototype, 'byteOffset').get;
   var dataLength = Object.getOwnPropertyDescriptor(DataView.prototype, 'byteLength').get;
+  // The six captured accessors take no arguments. Reuse an empty list
+  // without retaining the caller's view or any decoder state.
+  var noArgs = [];
 
   function error(code, message) {
     var result = new TypeError(message);
@@ -54,27 +57,28 @@
     var offset;
     var length;
     try {
-      backing = apply(typedBuffer, input, []);
-      offset = apply(typedOffset, input, []);
-      length = apply(typedLength, input, []);
+      backing = apply(typedBuffer, input, noArgs);
+      offset = apply(typedOffset, input, noArgs);
+      length = apply(typedLength, input, noArgs);
     } catch (failure) {
-      backing = apply(dataBuffer, input, []);
-      offset = apply(dataOffset, input, []);
-      length = apply(dataLength, input, []);
+      backing = apply(dataBuffer, input, noArgs);
+      offset = apply(dataOffset, input, noArgs);
+      length = apply(dataLength, input, noArgs);
     }
     return from(backing, offset, length);
   }
-  function text(buffer, encoding, start, end) {
-    return apply(decode, buffer, [encoding, start, end]);
+  function StringDecoder(encoding) {
+    var normalized = normalize(encoding);
+    this.encoding = normalized;
+    apply(setState, states, [this, {
+      encoding: normalized, carry: alloc(4), have: 0, total: 0
+    }]);
   }
-  function continuation(byte) { return (byte & 192) === 128; }
-  function width(byte) {
-    if (byte >= 192 && byte < 224) { return 2; }
-    if (byte >= 224 && byte < 240) { return 3; }
-    if (byte >= 240 && byte < 248) { return 4; }
-    return 0;
-  }
-  function writeBytes(s, buffer) {
+  StringDecoder.prototype.write = function write(input) {
+    // Strings are already decoded; they do not consume a pending byte prefix.
+    if (typeof input === 'string') { return input; }
+    var s = state(this);
+    var buffer = bytes(input);
     var offset = 0;
     var length = buffer.length;
     var output = '';
@@ -83,11 +87,13 @@
       while (s.have < s.total && offset < length) {
         // A non-continuation ends an incomplete UTF-8 sequence. Decode that
         // prefix as malformed, then reconsider this byte as new input.
-        if (s.encoding === 'utf8' && !continuation(buffer[offset])) { break; }
-        s.carry[s.have++] = buffer[offset++];
+        var next = buffer[offset];
+        if (s.encoding === 'utf8' && (next & 192) !== 128) { break; }
+        s.carry[s.have++] = next;
+        offset++;
       }
       if (s.have < s.total && offset === length) { return output; }
-      output = text(s.carry, s.encoding, 0, s.have);
+      output = apply(decode, s.carry, [s.encoding, 0, s.have]);
       s.have = 0;
       s.total = 0;
     }
@@ -95,14 +101,15 @@
     var end = length;
     var total = 0;
     if (s.encoding === 'utf8') {
+      // Only a trailing lead byte followed by too few continuation bytes
+      // can need more input. Read each of the last four bytes at most once.
       var start = length - 1;
-      var count = 0;
-      while (start >= offset && continuation(buffer[start]) && count < 3) {
-        start--;
-        count++;
+      var byte = buffer[start];
+      while ((byte & 192) === 128 && start > offset && length - start < 4) {
+        byte = buffer[--start];
       }
-      if (start >= offset) {
-        var expected = width(buffer[start]);
+      if (byte >= 192 && byte < 248) {
+        var expected = byte < 224 ? 2 : byte < 240 ? 3 : 4;
         if (expected > length - start) { end = start; total = expected; }
       }
     } else if (s.encoding === 'utf16le') {
@@ -119,30 +126,18 @@
       var remainder = (length - offset) % 3;
       if (remainder !== 0) { end = length - remainder; total = 3; }
     }
-    output += text(buffer, s.encoding, offset, end);
+    output += apply(decode, buffer, [s.encoding, offset, end]);
     if (end !== length) {
       s.have = length - end;
       s.total = total;
       for (var i = 0; i < s.have; i++) { s.carry[i] = buffer[end + i]; }
     }
     return output;
-  }
-  function StringDecoder(encoding) {
-    var normalized = normalize(encoding);
-    this.encoding = normalized;
-    apply(setState, states, [this, {
-      encoding: normalized, carry: alloc(4), have: 0, total: 0
-    }]);
-  }
-  StringDecoder.prototype.write = function write(input) {
-    // Strings are already decoded; they do not consume a pending byte prefix.
-    if (typeof input === 'string') { return input; }
-    return writeBytes(state(this), bytes(input));
   };
   StringDecoder.prototype.end = function end(input) {
     var output = input === undefined ? '' : this.write(input);
     var s = state(this);
-    if (s.have > 0) { output += text(s.carry, s.encoding, 0, s.have); }
+    if (s.have > 0) { output += apply(decode, s.carry, [s.encoding, 0, s.have]); }
     s.have = 0;
     s.total = 0;
     return output;

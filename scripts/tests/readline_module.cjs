@@ -399,6 +399,42 @@ function sharedCandidate() {
   return { api, sharedEvents, sharedDecoder };
 }
 
+test('shared UTF-8 decoder preserves every lead byte and carry boundary', testOptions, () => {
+  const { sharedDecoder } = sharedCandidate();
+  function trace(Decoder, input) {
+    const reader = new Decoder('utf8');
+    const first = reader.write(input);
+    const need = reader.lastNeed, total = reader.lastTotal;
+    // Complete a pending prefix, then terminate a malformed prefix with ASCII.
+    const second = reader.write(Buffer.from([0x80, 0x41, 0xe2, 0x82, 0x0a]));
+    return [first, need, total, second, reader.lastNeed, reader.lastTotal, reader.end()];
+  }
+  for (let lead = 0; lead < 256; lead++) {
+    for (let count = 0; count <= 4; count++) {
+      const bytes = Buffer.from([0x61, lead, ...Array(count).fill(0x80)]);
+      assert.deepEqual(trace(sharedDecoder.StringDecoder, bytes), trace(decoder.StringDecoder, bytes),
+        `byte ${lead}, trailing continuations ${count}`);
+    }
+  }
+});
+
+test('shared decoder reads the selected view and copies pending bytes before returning', () => {
+  const { sharedDecoder } = sharedCandidate();
+  for (const View of [DataView, Uint8Array]) {
+    const bytes = Uint8Array.from([0x41, 0x61, 0xe2, 0x82, 0xac, 0x5a]);
+    const part = new View(bytes.buffer, 1, 3);
+    for (const key of ['buffer', 'byteOffset', 'byteLength']) {
+      Object.defineProperty(part, key, { get() { throw new Error('public ' + key); } });
+    }
+    const reader = new sharedDecoder.StringDecoder();
+    assert.equal(reader.write(part), 'a');
+    assert.equal(reader.lastNeed, 1);
+    bytes.fill(0, 0, 4);
+    assert.equal(reader.end(new View(bytes.buffer, 4, 2)), '€Z');
+    assert.equal(reader.lastNeed, 0);
+  }
+});
+
 test('canonical events and decoder compose with readline over 512 byte partitions', testOptions, () => {
   const { api, sharedEvents } = sharedCandidate();
   let seed = 0x7e21395;

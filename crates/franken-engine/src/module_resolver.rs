@@ -5839,6 +5839,62 @@ mod module_replay_tests {
     }
 
     #[test]
+    fn frozen_program_code_round_trips_with_the_replay_budget_bd_x1sch() {
+        let (entry, resolver) = fixture("module.exports = 42;");
+        let request = child_request(&entry);
+        let child = resolver
+            .resolve(&request, &context())
+            .unwrap()
+            .module
+            .record;
+        let (_, legacy) = resolver.start_replay_capture(&entry, limits()).unwrap();
+        let legacy = serde_json::to_value(legacy.finish().unwrap()).unwrap();
+        assert!(legacy.get("frozen_program_code").is_none());
+        let old: DeliveredModuleReplayInputs = serde_json::from_value(legacy).unwrap();
+        assert!(
+            !old.replay(limits())
+                .unwrap()
+                .1
+                .unwrap()
+                .is_frozen_program_code(&child)
+        );
+
+        let installed = resolver
+            .with_frozen_program_code(BTreeSet::from([child.id.clone()]))
+            .wrap_resolver(|provider| provider);
+        for syntax in [ModuleSyntax::Json, ModuleSyntax::Wasm, ModuleSyntax::Script] {
+            let mut data = child.clone();
+            data.syntax = syntax;
+            assert!(!installed.is_frozen_program_code(&data));
+        }
+        let mut external = child.clone();
+        external.provenance.kind = ModuleSourceKind::ExternalRegistry;
+        assert!(!installed.is_frozen_program_code(&external));
+        let (recording, capture) = installed.start_replay_capture(&entry, limits()).unwrap();
+        let delivered = recording.resolve_shared(&request, &context()).unwrap();
+        assert!(recording.is_frozen_program_code(&delivered.module.record));
+        let bytes = serde_json::to_vec(&capture.finish().unwrap()).unwrap();
+        let inputs: DeliveredModuleReplayInputs = serde_json::from_slice(&bytes).unwrap();
+        let mut limit = limits();
+        limit.max_graph_bytes = bytes.len() as u64;
+        let replay = inputs.replay(limit).unwrap().1.unwrap();
+        let delivered = replay.resolve_shared(&request, &context()).unwrap();
+        assert!(replay.is_frozen_program_code(&delivered.module.record));
+        replay.finish_replay().unwrap();
+        limit.max_graph_bytes -= 1;
+        assert!(matches!(
+            inputs.replay(limit),
+            Err(ModuleReplayError::BudgetExceeded)
+        ));
+        let initial_size = module_replay_encoded_size(&old, limits().max_graph_bytes).unwrap();
+        limit.max_graph_bytes = initial_size;
+        assert!(matches!(
+            installed.start_replay_capture(&entry, limit),
+            Err(ModuleReplayError::BudgetExceeded)
+        ));
+    }
+
+    #[test]
     fn capture_replays_ordered_routes_metadata_absence_and_deduplicated_bytes() {
         let (entry, installed) = fixture("module.exports = 42;");
         let request = child_request(&entry);

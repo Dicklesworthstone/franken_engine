@@ -1380,11 +1380,16 @@ fn frozen_program_calls_reach_the_compact_executor_bd_x1sch() {
             .register_workspace_module(id, ModuleDefinition::new(ModuleSyntax::CommonJs, text))
             .unwrap();
     }
-    let resolver = ExecutionModuleResolver::new(entry, Arc::new(registry), Arc::new(AllowAllPolicy));
+    let resolver =
+        ExecutionModuleResolver::new(entry, Arc::new(registry), Arc::new(AllowAllPolicy));
     for mut config in [test_quickjs_config(), test_v8_config()] {
         config.commonjs_entry = true;
-        config.granted_capabilities.remove(&RuntimeCapability::FsWrite);
-        config.granted_capabilities.remove(&RuntimeCapability::ProcessSpawn);
+        config
+            .granted_capabilities
+            .remove(&RuntimeCapability::FsWrite);
+        config
+            .granted_capabilities
+            .remove(&RuntimeCapability::ProcessSpawn);
         let run = |resolver, plan| {
             let mut core = InterpreterCore::new(config.clone(), "frozen-call");
             core.module_resolver = Some(InstalledModuleResolver {
@@ -1395,7 +1400,9 @@ fn frozen_program_calls_reach_the_compact_executor_bd_x1sch() {
             core.execute_with_trace_handoff(&module, plan, TraceHandoff::RetainInCore)
                 .expect("cross-module loop")
         };
-        let frozen = resolver.clone().with_frozen_program_code(BTreeSet::from([path.to_owned()]));
+        let frozen = resolver
+            .clone()
+            .with_frozen_program_code(BTreeSet::from([path.to_owned()]));
         let reference = run(frozen.clone(), None);
         let public = run(frozen, Some(&plan));
         let host = run(resolver.clone(), Some(&plan));

@@ -3189,6 +3189,7 @@ mod tests {
         let mut expected: BTreeSet<String> =
             STREAM_GLOBALS.iter().map(|name| name.to_string()).collect();
         expected.extend(STREAM_PLACEHOLDERS.iter().map(|(name, _)| name.to_string()));
+        expected.insert("__franken_node_major".into());
         expected.extend(
             [
                 "%ForAwaitAsyncIterator",

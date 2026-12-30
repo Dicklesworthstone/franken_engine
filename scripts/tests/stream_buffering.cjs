@@ -20,7 +20,7 @@ function compileStream(source, filename = defaultSource) {
     '(function (__franken_stream_events, __franken_stream_string_decoder, ' +
     '__franken_stream_next_tick, __franken_stream_preserve_chunks, ' +
     '__franken_stream_defer_idle_eof, __franken_stream_read_prefix, ' +
-    '__franken_stream_text_tail, __franken_stream_plain_text_slice, AbortSignal) { return ' +
+    '__franken_stream_text_tail, __franken_stream_plain_text_slice, __franken_node_major, AbortSignal) { return ' +
     source + '; })',
     { filename });
   return (events, decoder, nextTick, signal = globalThis.AbortSignal, major = hostMajor) =>
@@ -29,7 +29,7 @@ function compileStream(source, filename = defaultSource) {
     factory(events, decoder, nextTick, () => major >= 26, () => major >= 24, () => undefined,
             Function.call.bind(intrinsicTextSlice),
             () => Object.getOwnPropertyDescriptor(String.prototype, 'slice')?.value === intrinsicTextSlice,
-            signal);
+            () => major, signal);
 }
 function loadStream(filename = defaultSource) {
   return compileStream(fs.readFileSync(filename, 'utf8'), filename)(
@@ -705,6 +705,100 @@ async function byteRelayTrace(io) {
   return events;
 }
 
+async function objectEncodingTrace(io, batch) {
+  const events = [];
+  const tag = {};
+  const item = {};
+  function record(chunk, encoding) {
+    events.push([chunk === item, encoding === tag ? 'tag' : encoding]);
+  }
+  const sink = new io.Writable({
+    objectMode: true, defaultEncoding: 'hex',
+    write(chunk, encoding, done) { record(chunk, encoding); done(); },
+    writev(entries, done) {
+      events.push(['vector', entries.allBuffers]);
+      for (const entry of entries) record(entry.chunk, entry.encoding);
+      done();
+    },
+  });
+  if (batch) sink.cork();
+  sink.write(item);
+  sink.write(item, () => events.push('callback'));
+  for (const encoding of [null, '', false, 0, 'custom', 'buffer', tag]) sink.write(item, encoding);
+  sink.end(item, () => events.push('end'));
+  await tick();
+  return events;
+}
+
+async function writableRelay(io, depth) {
+  const stages = [];
+  const events = [];
+  const frames = [];
+  const bytes = Buffer.from('xπ!y').subarray(1, -1);
+  for (let i = 0; i < depth; i++) {
+    stages.push(new io.Writable({
+      highWaterMark: bytes.length,
+      write(chunk, encoding, done) {
+        frames.push(new Error().stack.split('\n').length - 1);
+        events.push([i, chunk === bytes, chunk.toString(), encoding, this.writableLength]);
+        if (i + 1 < depth) events.push([i, stages[i + 1].write(chunk)]);
+        done();
+      },
+    }));
+  }
+  const previous = Error.stackTraceLimit;
+  try {
+    Error.stackTraceLimit = 100;
+    events.push(stages[0].write(bytes, error => events.push(['callback', error?.code])));
+    assert.equal(frames.length, depth, 'all adapters must run before write returns');
+  } finally {
+    Error.stackTraceLimit = previous;
+    for (const stage of stages) stage.end();
+  }
+  await tick();
+  return { events, frames };
+}
+
+async function endChunkTrace(io, destroy) {
+  const events = [];
+  const sink = new io.Writable({
+    write(chunk, encoding, done) { events.push([chunk.toString(), encoding]); done(); },
+  });
+  sink.on('error', error => events.push(['error', error.code]));
+  sink.on('close', () => events.push('close'));
+  sink.on('finish', () => events.push('finish'));
+  sink.write = () => assert.fail('end called the public write override');
+  if (destroy) sink.destroy();
+  else sink.end('41', 'hex', error => events.push(['first', error?.code]));
+  events.push(sink.end('!', error => events.push(['second', error?.code])) === sink);
+  await tick();
+  return events;
+}
+
+async function checkWritableRelay(stream) {
+  for (const batch of [false, true]) {
+    assert.deepEqual(await objectEncodingTrace(stream, batch), await objectEncodingTrace(nativeStream, batch));
+  }
+  const sink = new stream.Writable({ decodeStrings: false, write(chunk, encoding, done) { done(); } });
+  assert.throws(() => sink.write(null, 'bad-encoding'), { code: 'ERR_STREAM_NULL_VALUES' });
+  if (hostMajor >= 24) assert.throws(() => sink.write('x', 'buffer'), { code: 'ERR_UNKNOWN_ENCODING' });
+  else assert.equal(sink.write('x', 'buffer'), true);
+  sink.end();
+  for (const destroy of [false, true]) {
+    assert.deepEqual(await endChunkTrace(stream, destroy), await endChunkTrace(nativeStream, destroy));
+  }
+  const depth = 12;
+  const { events, frames } = await writableRelay(stream, depth);
+  assert.deepEqual(events, (await writableRelay(nativeStream, depth)).events);
+  assert(frames.at(-1) < 100, 'truncated writable stack');
+  // Each synchronous adapter needs write() and the user hook. A third
+  // frame per hop would exhaust the strict 32-frame budget here.
+  for (let i = 1; i < depth; i++) {
+    const growth = frames[i] - frames[i - 1];
+    assert(growth > 0 && growth <= 2, `writable relay added ${growth} frames`);
+  }
+}
+
 async function decodedRelay(stream, depth) {
   const sources = [];
   const events = [];
@@ -860,6 +954,7 @@ async function sourceTests(filename) {
   await tick();
   const writable = await checkWritable(stream);
   assert.deepEqual(await byteRelayTrace(stream), await byteRelayTrace(nativeStream));
+  await checkWritableRelay(stream);
   await checkDecodedRelay(stream);
   await checkNestedFinalization(stream);
   await checkWriteCompletions(filename);

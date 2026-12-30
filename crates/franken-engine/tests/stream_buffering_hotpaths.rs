@@ -238,6 +238,51 @@ fn buffered_writes_preserve_callbacks_backpressure_and_finish_order() {
 }
 
 #[test]
+fn writable_adapters_preserve_chunks_and_object_mode_encoding_arguments() {
+    let source = r#"
+const stream = require("node:stream");
+const tags = [];
+const sink = new stream.Writable({
+    objectMode: true, defaultEncoding: "hex",
+    write(chunk, encoding, done) { tags.push(chunk + ":" + String(encoding)); done(); },
+    writev(entries, done) {
+        tags.push("vector:" + entries.allBuffers);
+        for (const entry of entries) tags.push(entry.chunk + ":" + String(entry.encoding));
+        done();
+    }
+});
+sink.write(1);
+sink.write(2, () => tags.push("callback"));
+sink.cork();
+sink.write(3, "custom");
+sink.write(4, false);
+sink.write = () => { throw Error("public write called by end"); };
+sink.end(5, () => console.log(tags.join(",")));
+
+const bytes = Buffer.from("ok");
+const hops = [];
+let delivered = 0;
+for (let i = 0; i < 12; i++) {
+    hops.push(new stream.Writable({
+        highWaterMark: 2,
+        write(chunk, encoding, done) {
+            if (chunk !== bytes || encoding !== "buffer") throw Error("chunk changed");
+            delivered++;
+            if (i + 1 < hops.length && !hops[i + 1].write(chunk)) throw Error("pressure");
+            done();
+        }
+    }));
+}
+console.log(hops[0].write(bytes), delivered, hops[0].writableLength);
+for (const hop of hops) hop.end();
+"#;
+    assert_eq!(
+        console_lines(source),
+        "true 12 0\n1:undefined,2:null,vector:false,3:custom,4:false,5:null,callback"
+    );
+}
+
+#[test]
 fn stream_buffer_limits_validate_and_defaults_are_shared_by_cjs_aliases() {
     assert_eq!(
         console_lines(include_str!(

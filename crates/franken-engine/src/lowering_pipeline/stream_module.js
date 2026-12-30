@@ -10,6 +10,7 @@
   // Capture this realm's target once, independently of the installed host.
   const node26Streams = __franken_stream_preserve_chunks();
   const deferIdleEof = __franken_stream_defer_idle_eof();
+  const rejectBufferStringEncoding = __franken_node_major() >= 24;
   // The intrinsic queues a handler and its arguments. Keep user callbacks
   // as arguments so ordinary JS call semantics apply when the job runs.
   function deliverError(callback, error) { callback(error); }
@@ -1757,23 +1758,29 @@
   Writable.prototype.pipe = function () {
     errorOrDestroy(this, makeError(Error, 'ERR_STREAM_CANNOT_PIPE', 'Cannot pipe, not readable'));
   };
-  function writeChunk(stream, chunk, encoding, callback) {
-    const state = stream._writableState;
+  // end(chunk) uses the same implementation even if a subclass overrides
+  // write(). Only that private caller needs the actual rejection error.
+  const kEndChunk = Symbol('kEndChunk');
+  const writeChunk = Writable.prototype.write = function (chunk, encoding, callback) {
+    const state = this._writableState;
     if (typeof encoding === 'function') {
       callback = encoding;
-      encoding = state.defaultEncoding;
-    } else {
-      if (!encoding) {
-        encoding = state.defaultEncoding;
-      } else if (encoding !== 'buffer' && !isEncoding(encoding)) {
-        throw errors.unknownEncoding(encoding);
-      }
-      if (typeof callback !== 'function') callback = nop;
+      encoding = null;
     }
+    // Object-mode hooks see the supplied encoding verbatim, including
+    // undefined for write(value) and null for write(value, callback).
     if (chunk === null) {
       throw errors.nullValues();
     } else if (!state.objectMode) {
+      if (encoding && encoding !== 'buffer' && !isEncoding(encoding)) {
+        throw errors.unknownEncoding(encoding);
+      }
       if (typeof chunk === 'string') {
+        if (!encoding) encoding = state.defaultEncoding;
+        // Node 22 accepts the internal byte marker on unconverted text.
+        if (encoding === 'buffer' && (rejectBufferStringEncoding || state.decodeStrings !== false)) {
+          throw errors.unknownEncoding(encoding);
+        }
         if (state.decodeStrings !== false) {
           chunk = Buffer.from(chunk, encoding);
           encoding = 'buffer';
@@ -1792,10 +1799,11 @@
       error = errors.destroyed('write');
     }
     if (error) {
-      __franken_stream_next_tick(deliverError, callback, error);
-      errorOrDestroy(stream, error, true);
-      return error;
+      __franken_stream_next_tick(deliverError, typeof callback === 'function' ? callback : nop, error);
+      errorOrDestroy(this, error, true);
+      return callback === kEndChunk ? error : false;
     }
+    if (typeof callback !== 'function') callback = nop;
     state.pendingcb++;
     // Start the write in this frame. Each adapter can synchronously relay
     // the chunk into another writable before the first _write returns.
@@ -1810,40 +1818,12 @@
       state.writecb = callback;
       state.writing = true;
       state.sync = true;
-      stream._write(chunk, encoding, state.onwrite);
+      this._write(chunk, encoding, state.onwrite);
       state.sync = false;
     }
     const ret = state.length === 0 || state.length < state.highWaterMark;
     if (!ret) state.needDrain = true;
     return ret && !state.errored && !state.destroyed;
-  }
-  Writable.prototype.write = function (chunk, encoding, callback) {
-    const state = this._writableState;
-    if (state.objectMode && ((encoding === undefined && callback === undefined) || typeof encoding === 'function')
-      && chunk !== null && !state.ending && !state.destroyed) {
-      // write(value) and write(value, callback) use the default encoding.
-      const done = encoding || nop;
-      state.pendingcb++;
-      state.length += 1;
-      if (state.writing || state.bufferProcessing || state.corked || state.errored || !state.constructed) {
-        state.buffered.push({ chunk: chunk, encoding: state.defaultEncoding, callback: done });
-        if (state.allBuffers && state.defaultEncoding !== 'buffer') state.allBuffers = false;
-        if (done !== nop) state.allNoop = false;
-      } else {
-        state.writelen = 1;
-        state.writecb = done;
-        state.writing = true;
-        state.sync = true;
-        this._write(chunk, state.defaultEncoding, state.onwrite);
-        state.sync = false;
-      }
-      // A synchronous _write can consume the whole chunk or buffer more.
-      // Only the outstanding length can require a later drain.
-      const ret = state.length === 0 || state.length < state.highWaterMark;
-      if (!ret) state.needDrain = true;
-      return ret && !state.errored && !state.destroyed;
-    }
-    return writeChunk(this, chunk, encoding, callback) === true;
   };
   Writable.prototype.cork = function () {
     this._writableState.corked++;
@@ -1994,7 +1974,7 @@
     }
     let error;
     if (chunk !== null && chunk !== undefined) {
-      const ret = writeChunk(this, chunk, encoding);
+      const ret = streamApply(writeChunk, this, [chunk, encoding, kEndChunk]);
       if (ret instanceof Error) error = ret;
     }
     if (state.corked) {

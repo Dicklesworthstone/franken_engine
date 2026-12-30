@@ -10869,6 +10869,34 @@ fn rest_parameter_joins_trailing_argument_labels_bd_ur3tk_1() {
 }
 
 #[test]
+fn fs_stream_path_observes_url_state_through_a_public_reference() {
+    let args = RegRange { start: 0, count: 1 };
+    for label in [Label::Public, Label::Secret] {
+        for (text, valid) in [("file:///a%20b", true), ("file:///a%2fb", false)] {
+            let mut core = test_interpreter();
+            core.write_reg_with_label(0, Value::str(text), label.clone())
+                .expect("URL input");
+            let url = core.construct_url(None, args).expect("construct URL");
+            let _ = core.take_pending_hostcall_result_label();
+            core.write_reg_with_label(0, url, Label::Public)
+                .expect("public URL reference");
+            let path = core.fs_stream_path(args);
+            if valid {
+                assert_eq!(path.expect("decoded path"), Value::str("/a b"));
+                assert_eq!(
+                    core.take_pending_hostcall_result_label()
+                        .unwrap_or(Label::Public),
+                    label
+                );
+            } else {
+                path.expect_err("encoded separator");
+                assert_eq!(core.pending_exception_label, label);
+            }
+        }
+    }
+}
+
+#[test]
 fn url_state_is_memory_exact_ifc_labeled_and_seed_cleared_bd_8y0gs() {
     let mut core = test_interpreter();
     let seed = core

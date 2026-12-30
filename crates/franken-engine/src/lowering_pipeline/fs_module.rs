@@ -54,10 +54,11 @@ pub(super) const SOURCE_BYTES: usize = SOURCE.len();
 static FILESYSTEM_SOURCE: NativeModuleSource = NativeModuleSource::new("franken:fs", SOURCE);
 const PROMISE_READ_INTRINSIC: &str = "%FsReadPromise";
 const QUEUE_MICROTASK_INTRINSIC: &str = "%FsQueueMicrotask";
-const PLACEHOLDERS: [(&str, &str); 4] = [
+const PLACEHOLDERS: [(&str, &str); 5] = [
     ("__franken_fs_read", "%FsRead"),
     ("__franken_fs_write", "%FsWrite"),
     ("__franken_fs_class", "%FsClass"),
+    ("__franken_fs_stream_path", "%FsStreamPath"),
     ("__franken_util_inspect", "%UtilInspect"),
 ];
 const GLOBALS: [&str; 17] = [
@@ -87,6 +88,7 @@ pub(super) fn intrinsic_capability(name: &str) -> Option<&'static str> {
         PROMISE_READ_INTRINSIC => Some(crate::capability::FS_READ_PROMISE_CAPABILITY),
         QUEUE_MICROTASK_INTRINSIC => Some("builtin:FsQueueMicrotask"),
         "%FsClass" => Some("builtin:FsClass"),
+        "%FsStreamPath" => Some("builtin:FsStreamPath"),
         _ => None,
     }
 }
@@ -1244,6 +1246,7 @@ mod tests {
             "%FsClass".into(),
             "%FsQueueMicrotask".into(),
             "%FsRead".into(),
+            "%FsStreamPath".into(),
             "%FsWrite".into(),
             "%NodeError".into(),
             "%UtilInspect".into(),
@@ -1399,6 +1402,7 @@ mod tests {
             "%FsWrite",
             "%FsQueueMicrotask",
             "%FsClass",
+            "%FsStreamPath",
             "%UtilInspect",
         ] {
             assert!(ordinary_names.contains(intrinsic));
@@ -1569,6 +1573,11 @@ mod tests {
         assert_eq!(intrinsic_capability("%FsReadPromiseExtra"), None);
         assert_eq!(intrinsic_capability("__franken_fs_read_promise"), None);
         assert_eq!(intrinsic_capability("__franken_fs_write"), None);
+        assert_eq!(intrinsic_capability("__franken_fs_stream_path"), None);
+        assert_eq!(
+            intrinsic_capability("%FsStreamPath"),
+            Some("builtin:FsStreamPath")
+        );
     }
 
     #[test]

@@ -65,7 +65,7 @@ impl InterpreterCore {
         })
     }
 
-    fn node_url_charge_text(&mut self, bytes: usize) -> Result<(), InterpreterError> {
+    pub(super) fn node_url_charge_text(&mut self, bytes: usize) -> Result<(), InterpreterError> {
         self.check_string_limit(bytes)?;
         for _ in 0..bytes.div_ceil(64).max(1) {
             self.json_charge_work()?;

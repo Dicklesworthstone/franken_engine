@@ -110,6 +110,39 @@ fn handle_read_stream_keeps_its_cursor_and_closes_the_original_owner() {
 }
 
 #[test]
+fn stream_open_uses_the_original_file_url_even_after_mutation() {
+    let source = r#"
+const fs = require('fs');
+const url = new URL('file:///first%20file');
+const target = new URL('file:///result%20file');
+const input = fs.createReadStream(url, {encoding: 'utf8'});
+const output = fs.createWriteStream(target);
+console.log(input.path, output.path);
+url.pathname = '/other';
+target.pathname = '/other';
+input.pipe(output);
+output.on('close', () => console.log(output.bytesWritten));
+"#;
+    for lane in [LaneChoice::QuickJs, LaneChoice::V8] {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::write(root.path().join("first file"), "first").unwrap();
+        std::fs::write(root.path().join("other"), "untouched").unwrap();
+        assert_eq!(
+            run(source, root.path(), lane, &["fs_read", "fs_write"]).expect("URL streams"),
+            ["/first file /result file", "5"]
+        );
+        assert_eq!(
+            std::fs::read_to_string(root.path().join("result file")).unwrap(),
+            "first"
+        );
+        assert_eq!(
+            std::fs::read_to_string(root.path().join("other")).unwrap(),
+            "untouched"
+        );
+    }
+}
+
+#[test]
 fn stream_factory_does_not_grant_descriptor_or_read_authority() {
     for lane in [LaneChoice::QuickJs, LaneChoice::V8] {
         for caps in [&["fs_read"][..], &["fs_write"][..]] {

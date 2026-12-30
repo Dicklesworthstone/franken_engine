@@ -3649,6 +3649,25 @@ impl InterpreterCore {
         }
     }
 
+    /// Resolve file stream URLs from the same internal record as open().
+    /// Both the string and conversion errors depend on the URL's current
+    /// state, which may have changed since the caller acquired its reference.
+    pub(super) fn fs_stream_path(&mut self, args: RegRange) -> Result<Value, InterpreterError> {
+        let input = self.builtin_arg(args, 0)?;
+        let label = self
+            .join_arg_range_label(args)?
+            .join(&self.url_argument_state_label(&[input.as_ref()]));
+        self.url_conversion_scope(label, |core| {
+            if let Some(Value::Object(id)) = &input
+                && let Some(state) = core.url_objects.get(id)
+            {
+                core.node_url_charge_text(state.href.len())?;
+            }
+            core.fs_path_argument(input.as_ref(), "path")
+                .map(Value::str)
+        })
+    }
+
     /// The path that a file function is given: a string, the bytes of a
     /// Buffer or a `file:` URL. The inner error is the program's mistake.
     fn fs_path(

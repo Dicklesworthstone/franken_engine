@@ -16340,6 +16340,7 @@ impl InterpreterCore {
 
             // `fs.Stats` and `fs.Dirent`, for the module that exports them.
             "builtin:FsClass" => self.fs_class_value(args),
+            "builtin:FsStreamPath" => self.fs_stream_path(args),
 
             "builtin:QueueMicrotask" | "builtin:FsQueueMicrotask" => {
                 // queueMicrotask(cb) — enqueue a plain microtask (bd-suwvw).

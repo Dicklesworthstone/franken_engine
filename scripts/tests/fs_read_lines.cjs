@@ -51,8 +51,9 @@ function createHarness(options = {}) {
   const source = options.source || fs.readFileSync(process.env.READ_LINES_FS_SOURCE ||
     path.join(base, 'fs_module.js'), 'utf8');
   const api = new Function('__franken_fs_read', '__franken_fs_write', 'require',
-    '__franken_util_inspect', 'return ' + source)(
+    '__franken_fs_stream_path', '__franken_util_inspect', 'return ' + source)(
     effect.bind(null, 'fs:read'), effect.bind(null, 'fs:write'), load,
+    require('node:url').fileURLToPath,
     (value, depth, options) => require('node:util').inspect(value, { ...options, depth }));
   return { api, streams, readline, live, effects, loads };
 }
@@ -64,6 +65,41 @@ if (require.main === module) {
     const root = fs.mkdtempSync(path.join(os.tmpdir(), 'franken-read-lines-'));
     // Kept for test inspection; no user source or repository file is removed.
     const file = path.join(root, 'input'); fs.writeFileSync(file, data); return { root, file };
+  }
+  for (const writable of [false, true]) {
+    const method = writable ? 'createWriteStream' : 'createReadStream';
+    test(method + ' captures a file URL before the deferred open', async t => {
+      for (const lane of [reference, createHarness()]) {
+        const { root } = fixture(t, 'untouched');
+        const first = path.join(root, 'café 1');
+        const second = path.join(root, 'input');
+        fs.writeFileSync(first, 'first');
+        const url = require('node:url').pathToFileURL(first);
+        const stream = lane.api[method](url);
+        const closed = events.once(stream, 'close');
+        assert.equal(stream.path, first);
+        url.href = require('node:url').pathToFileURL(second).href;
+        let seen = '';
+        if (writable) stream.end('updated');
+        else stream.on('data', chunk => { seen += chunk.toString(); });
+        await closed;
+        assert.equal(seen, writable ? '' : 'first');
+        assert.equal(fs.readFileSync(first, 'utf8'), writable ? 'updated' : 'first');
+        assert.equal(fs.readFileSync(second, 'utf8'), 'untouched');
+        if (lane.live) assert.equal(lane.live.size, 0);
+
+        const invalid = new URL('https://example.org/');
+        assert.throws(() => lane.api[method](invalid), { code: 'ERR_INVALID_URL_SCHEME' });
+        const owner = await lane.api.promises.open(first, writable ? 'a' : 'r');
+        const borrowed = lane.api[method](invalid, { fd: owner });
+        assert.equal('path' in borrowed, false);
+        const released = events.once(borrowed, 'close');
+        borrowed.destroy();
+        await released;
+        assert.equal(owner.fd, -1);
+        if (lane.live) assert.equal(lane.live.size, 0);
+      }
+    });
   }
   async function collect(h, options, lane) {
     const rl = h.readLines(options);

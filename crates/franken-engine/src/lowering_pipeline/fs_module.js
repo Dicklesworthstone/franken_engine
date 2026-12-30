@@ -1235,6 +1235,17 @@
         drainDestroy(state);
       });
     }
+    function streamPath(path, options) {
+      // An existing descriptor owns the stream. Its ignored path argument
+      // must not be inspected, retained or published on the stream.
+      if (options.fd !== undefined && options.fd !== null) { return undefined; }
+      // Resolve a mutable URL before scheduling _construct. The private
+      // path for open() and the initial public path must agree.
+      if (path !== null && typeof path === 'object' && !isView(path)) {
+        return __franken_fs_stream_path(path);
+      }
+      return path;
+    }
     function initialize(stream, path, options) {
       if (states === undefined) { states = new NativeWeakMap(); }
       var state = { path: path, options: options, owner: undefined,
@@ -1249,7 +1260,7 @@
         bindOwner(state, owner);
       }
       apply(setHandle, states, [stream, state]);
-      stream.path = path;
+      if (state.owner === undefined) { stream.path = path; }
       stream.flags = options.flags;
       stream.mode = options.mode;
       // Signal lifetime belongs to the shared base stream. This owner only
@@ -1259,6 +1270,7 @@
     class ReadStream extends streams.Readable {
       constructor(path, options, owner) {
         var config = settings(options, owner);
+        path = streamPath(path, config);
         super({ highWaterMark: config.highWaterMark, encoding: config.encoding,
           autoDestroy: config.autoClose, emitClose: config.emitClose, signal: config.signal });
         initialize(this, path, config);
@@ -1418,6 +1430,7 @@
     class WriteStream extends streams.Writable {
       constructor(path, options, owner) {
         var config = settings(options, owner, true);
+        path = streamPath(path, config);
         super({ highWaterMark: config.highWaterMark, defaultEncoding: config.encoding,
           decodeStrings: true, autoDestroy: config.autoClose,
           emitClose: config.emitClose, signal: config.signal });

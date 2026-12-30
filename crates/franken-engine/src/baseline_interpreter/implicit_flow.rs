@@ -432,6 +432,7 @@ fn hostcall_derives_result(tag: &str) -> bool {
             | "builtin:UrlDomainToAscii"
             | "builtin:UrlDomainToUnicode"
             | "builtin:UrlFileUrlToPath"
+            | "builtin:FsStreamPath"
             | "builtin:UrlFormat"
             | "builtin:UrlParse"
             | "builtin:UrlPathToFileUrl"
